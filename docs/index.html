@@ -21,7 +21,7 @@
 <meta name="twitter:title" content="Exalt Eye — PoE2 price-check overlay">
 <meta name="twitter:description" content="Whole stash priced in ~1s. Best reward for every mechanic starred. Free alpha.">
 <meta name="twitter:image" content="https://exalteye-poe2.github.io/exalt-eye/hero-scan.jpg">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Exalt Eye","applicationCategory":"GameApplication","operatingSystem":"Windows","description":"Free Path of Exile 2 price-check overlay: whole-stash pricing and best reward for every mechanic starred.","url":"https://exalteye-poe2.github.io/exalt-eye/","downloadUrl":"https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Exalt Eye","applicationCategory":"GameApplication","operatingSystem":"Windows, Linux","description":"Free Path of Exile 2 price-check overlay: whole-stash pricing and best reward for every mechanic starred.","url":"https://exalteye-poe2.github.io/exalt-eye/","downloadUrl":"https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=Alegreya+Sans:ital,wght@0,400;0,500;0,700;1,400&display=swap" rel="stylesheet">
@@ -247,6 +247,15 @@
   footer .support-line{margin:0 auto 16px;color:var(--muted)}
   footer .solo-note{margin:0 auto 16px;font-size:14.5px}
 
+  /* ---------- os download table ---------- */
+  .os-table-wrap{max-width:780px;margin:0 auto 28px;overflow-x:auto}
+  .os-table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line-soft);border-radius:var(--radius);overflow:hidden}
+  .os-table th,.os-table td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--line-soft);vertical-align:top}
+  .os-table th{color:var(--gold);font-size:13px;letter-spacing:.08em;text-transform:uppercase}
+  .os-table td{color:var(--muted)}
+  .os-table td strong{color:var(--text)}
+  .os-table tr:last-child td{border-bottom:0}
+  .os-note{max-width:780px;margin:10px auto 0;color:var(--muted);text-align:center}
   /* ---------- faq ---------- */
   .faq{max-width:780px;margin:0 auto}
   .faq details{background:var(--panel);border:1px solid var(--line-soft);border-radius:var(--radius);margin-bottom:10px}
@@ -286,10 +295,11 @@
   <p class="tagline">See what your stash is worth. Instantly.</p>
   <p class="sub">A price overlay for <strong>Path of Exile&nbsp;2</strong>. Press one key and every recognized item in your stash, inventory, or reward window gets its market price drawn right on it — plus a running total of what it&rsquo;s all worth.</p>
   <div class="cta-row">
-    <a class="btn btn-download" href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">Download Alpha v0.1 on GitHub</a>
+    <a class="btn btn-download" href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">Download for Windows — Alpha v0.1</a>
+    <a class="btn btn-download" href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">Download for Linux — Alpha v0.1</a>
     <a class="btn btn-ghost" href="#alpha">Become a tester</a>
   </div>
-  <p class="dl-note">Windows · Alpha v0.1 (Dec 19, 2026), hosted on <a href="https://github.com/exalteye-poe2/exalt-eye/releases" target="_blank" rel="noopener">GitHub Releases</a>. Python is required for now — <a href="#install">install steps are below</a>. New alpha builds land on GitHub, so grab a fresh copy if yours is more than a few days old.</p>
+  <p class="dl-note"><strong>Windows</strong> (<code>exalt-eye-windows-v0.1-alpha.zip</code>) &amp; <strong>Linux alpha</strong> (<code>exalt-eye-linux-v0.1-alpha.zip</code>) · Alpha v0.1, hosted on <a href="https://github.com/exalteye-poe2/exalt-eye/releases" target="_blank" rel="noopener">GitHub Releases</a>. Python is required for now — <a href="#install">install steps are below</a>. New alpha builds land on GitHub, so grab a fresh copy if yours is more than a few days old.</p>
 
   <figure style="margin:0">
     <div class="shot-frame" data-zoom><img src="hero-scan.jpg" alt="Path of Exile 2 with Exalt Eye active: price labels on stash and inventory items, with total-worth pills under each panel"></div>
@@ -455,8 +465,27 @@
   <div class="wrap">
     <div class="section-head">
       <h2>Install</h2>
-      <p>Five minutes, once. After that it&rsquo;s just <code>run.bat</code> and play.</p>
+      <p>Five minutes, once. Pick your OS below — Windows launches with <code>run.bat</code>, Linux with <code>./run.sh</code>.</p>
       <div class="ornament" aria-hidden="true">◆</div>
+    </div>
+
+    <div class="os-table-wrap">
+      <table class="os-table">
+        <thead><tr><th>OS</th><th>File on the release page</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>Windows</strong></td>
+            <td><code>exalt-eye-windows-v0.1-alpha.zip</code></td>
+            <td>The original/main build. Windows OCR, launch with <code>run.bat</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Linux</strong></td>
+            <td><code>exalt-eye-linux-v0.1-alpha.zip</code></td>
+            <td>Linux alpha. Tesseract OCR, <code>./install.sh</code> + <code>./run.sh</code>. X11 session recommended; Heroic/Proton/Wine for the game is fine (see FAQ).</td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="os-note">Two different builds — pick the zip for your OS and don&rsquo;t mix files between them. Both buttons open the same GitHub release page in a new tab.</p>
     </div>
 
     <div class="install-grid">
@@ -464,9 +493,9 @@
         <h3>Getting set up</h3>
         <ol class="install-steps">
           <li><strong>Install Python</strong> from <a href="https://www.python.org" target="_blank" rel="noopener">python.org</a> — and on the first installer screen, tick <strong>&ldquo;Add python.exe to PATH&rdquo;</strong> before clicking Install.</li>
-          <li><strong>Download and unzip</strong> <a href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">Exalt Eye Alpha v0.1 on GitHub</a> anywhere you like (your Desktop is fine).</li>
+          <li><strong>Download and unzip</strong> your OS build from the <a href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">GitHub release page</a> — <code>exalt-eye-windows-v0.1-alpha.zip</code> on Windows, <code>exalt-eye-linux-v0.1-alpha.zip</code> on Linux — anywhere you like (your Desktop is fine).</li>
           <li><strong>Install the dependencies once:</strong> open a terminal in the unzipped folder and run <code>pip install -r requirements.txt</code>.</li>
-          <li><strong>Double-click <code>run.bat</code></strong> to launch Exalt Eye. Leave its console window open while you play.</li>
+          <li><strong>Launch it:</strong> on Windows, double-click <code>run.bat</code>; on Linux, run <code>./install.sh</code> once (installs Tesseract + dependencies), then <code>./run.sh</code>. Leave its console window open while you play.</li>
           <li><strong>Set Path of Exile 2 to Windowed Fullscreen</strong> (Options → Graphics) so the labels can draw over the game.</li>
           <li><strong>Press <kbd>Alt</kbd>+<kbd>F</kbd> in game.</strong> The very first scan downloads the item icons, so give it a moment — after that, scans are fast.</li>
         </ol>
@@ -517,11 +546,12 @@
       </div>
 
       <div class="alpha-cta">
-        <a class="btn btn-download" href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">Download Alpha v0.1 on GitHub</a>
+        <a class="btn btn-download" href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">Download for Windows — Alpha v0.1</a>
+        <a class="btn btn-download" href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">Download for Linux — Alpha v0.1</a>
         <a class="btn btn-ghost" href="mailto:exalteye@muse.ai?subject=Exalt%20Eye%20%E2%80%94%20bug%20report%20%2F%20feedback&amp;body=Screenshot%3A%20please%20attach%20one%20showing%20the%20bug%0AResolution%20%26%20UI%20scale%3A%20%0AKey%20pressed%3A%20%0AWhat%20happened%20%2F%20what%20I%20expected%3A%20%0AReview%20or%20idea%3A%20">Email a bug report</a>
         <a class="btn btn-ghost" href="https://discord.gg/ZeUa2gASB" target="_blank" rel="noopener">Join the Discord</a>
         <a class="btn btn-ghost" href="https://github.com/exalteye-poe2/exalt-eye" target="_blank" rel="noopener">View on GitHub</a>
-        <p class="dl-note">Windows · Alpha v0.1 — Dec 19, 2026 · Python required for now (<a href="#install">install steps</a>) · hosted on <a href="https://github.com/exalteye-poe2/exalt-eye/releases" target="_blank" rel="noopener">GitHub Releases</a></p>
+        <p class="dl-note"><strong>Windows</strong> &amp; <strong>Linux alpha</strong> builds · Alpha v0.1 · Python required for now (<a href="#install">install steps</a>) · hosted on <a href="https://github.com/exalteye-poe2/exalt-eye/releases" target="_blank" rel="noopener">GitHub Releases</a></p>
         <p class="support-line">Support &amp; feedback: <a href="mailto:exalteye@muse.ai">exalteye@muse.ai</a> or join the <a href="https://discord.gg/ZeUa2gASB" target="_blank" rel="noopener">Exalt Eye Discord</a> — send bug screenshots, your resolution and UI scale, what happened, plus reviews and ideas.</p>
         <div class="l-note">
           <img class="l-avatar" src="assets/l-avatar.webp" alt="L — chibi-style character with spiky black hair crouched on a chair" width="76" height="76" loading="lazy">
@@ -585,9 +615,16 @@
         </div>
       </details>
       <details>
+        <summary>Does it run on Linux? What about Heroic Launcher?</summary>
+        <div class="answer">
+          <p>Yes — there&rsquo;s now a <strong>Linux alpha</strong>: grab <code>exalt-eye-linux-v0.1-alpha.zip</code> from the <a href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">GitHub release page</a> (the <code>exalt-eye-windows-…</code> zip is the Windows build — don&rsquo;t mix them).</p>
+          <p>The overlay runs <strong>natively on Linux, next to the game</strong> — so PoE2 through <strong>Heroic</strong>, Steam/Proton, Lutris or Wine is fine; just don&rsquo;t run the overlay itself inside Wine. It uses <strong>Tesseract</strong> for OCR and needs an <strong>X11 session</strong> for global hotkeys, screenshots and click-through labels — native Wayland blocks those by design (some setups work via XWayland or compositor screenshot tools, and tester reports are very welcome). Keep the game in Borderless / Windowed Fullscreen on your primary monitor at 100% scaling for the alpha. Full install steps (<code>./install.sh</code>, then <code>./run.sh</code>) are in the README inside the Linux zip.</p>
+        </div>
+      </details>
+      <details>
         <summary>What do I need to run it?</summary>
         <div class="answer">
-          <p>Windows and, for now, <strong>Python</strong> — the <a href="#install">install steps above</a> walk through it in about five minutes. A single-file download with no Python needed is on the roadmap once the alpha settles.</p>
+          <p><strong>Windows</strong> (main build) or <strong>Linux</strong> (alpha, X11 session recommended — Heroic/Proton/Wine for the game is fine), and for now <strong>Python</strong> on both. The <a href="#install">install steps above</a> and the README in your OS zip walk through it in about five minutes. A single-file download with no Python needed is on the roadmap once the alpha settles.</p>
         </div>
       </details>
       <details>
