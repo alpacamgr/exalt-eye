@@ -538,10 +538,10 @@ def total_pill_specs(entries, img_size, rates):
 
     entries: [(label, result_or_None, (fallback_x_frac,
     fallback_y_frac)[, placement])]. Placement "stash": pill
-    centered right under the stash tab panel's bottom edge
-    (~0.80 of height on every tab type — measured on Pierre's
-    Unique/Currency/Expedition screenshots 2026-12-20), same
-    spot for every tab, clear of the life orb bottom-left
+    centered just below the stash tab panel's yellow bottom
+    border (~0.70 of height, image-44aa7ba7), same spot for
+    every tab, clear of the highlight-search text and the
+    life orb bottom-left
     (the old below-lowest-slot anchor landed on the life bar
     on the Unique tab). Default placement "below": pill
     centered at the bottom of its panel, x = center of the
@@ -568,16 +568,19 @@ def total_pill_specs(entries, img_size, rates):
         text = f"{label}: {format_total_price(total, rates)}"
         style = None
         if placement == "stash":
-            # Fixed anchor under the tab panel: panel spans
-            # x ~0..0.61*height (UI scales with height), bottom
-            # edge ~0.80*height on every tab type. Pill bottom
-            # at 0.832*height sits in the dark strip between
-            # panel and highlight-search row, right of the
-            # life orb. Slots/tab type must not move it.
+            # Fixed anchor near the tab panel's yellow bottom
+            # border (~0.70*height, image-44aa7ba7): pill bottom
+            # at 0.725*height sits just below that line in the
+            # empty dark strip, clear of the highlight-search
+            # text below (0.832 hid it) and the life orb.
+            # Slots/tab type must not move it.
             x = 0.304 * height
-            y = 0.832 * height
+            y = 0.725 * height
         elif placement == "gold":
-            # Pill just right of the gold counter, below the grid,
+            # Pill right of the gold counter, below the grid —
+            # center width-467*scale: at width-607 the pill's
+            # left edge covered the gold amount's last digits
+            # (image-44aa7ba7, 1,334,07x hidden).
             # box the same height as the gold counter box.
             # Measured on Pierre's full-res screenshot
             # (image-509b9dac.jpg, 3439x1439): gold box border
@@ -594,7 +597,7 @@ def total_pill_specs(entries, img_size, rates):
             # (Pierre, 2026-12-19). NOTE: styled specs anchor
             # at the CENTER
             # in draw(); unstyled keep the old text-bottom anchor.
-            x = width - 607 * scale
+            x = width - 467 * scale
             y = 1176.5 * scale
             style = (15, 39 * scale)
         else:
