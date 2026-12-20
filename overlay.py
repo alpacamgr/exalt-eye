@@ -529,10 +529,16 @@ def total_pill_specs(entries, img_size, rates):
     """Pure layout for total-worth pills: [(x, y, text, style)].
 
     entries: [(label, result_or_None, (fallback_x_frac,
-    fallback_y_frac)[, placement])]. Default placement "below":
-    pill centered at the bottom of its panel, x = center of the
-    scanned slots' bounding box, y = below the lowest slot
-    (stash; Pierre asked a bit lower, 2026-12-19); style None
+    fallback_y_frac)[, placement])]. Placement "stash": pill
+    centered right under the stash tab panel's bottom edge
+    (~0.80 of height on every tab type — measured on Pierre's
+    Unique/Currency/Expedition screenshots 2026-12-20), same
+    spot for every tab, clear of the life orb bottom-left
+    (the old below-lowest-slot anchor landed on the life bar
+    on the Unique tab). Default placement "below": pill
+    centered at the bottom of its panel, x = center of the
+    scanned slots' bounding box, y = below the lowest slot;
+    style None
     (draw() uses the big font, box sized to the text, y = text
     bottom anchor). Placement "gold" (inventory): pill right of
     the gold counter under the inventory grid, so it never covers
@@ -553,7 +559,16 @@ def total_pill_specs(entries, img_size, rates):
         total = result["total_value"] if result else 0.0
         text = f"{label}: {format_total_price(total, rates)}"
         style = None
-        if placement == "gold":
+        if placement == "stash":
+            # Fixed anchor under the tab panel: panel spans
+            # x ~0..0.61*height (UI scales with height), bottom
+            # edge ~0.80*height on every tab type. Pill bottom
+            # at 0.832*height sits in the dark strip between
+            # panel and highlight-search row, right of the
+            # life orb. Slots/tab type must not move it.
+            x = 0.304 * height
+            y = 0.832 * height
+        elif placement == "gold":
             # Pill just right of the gold counter, below the grid,
             # box the same height as the gold counter box.
             # Measured on Pierre's full-res screenshot
@@ -590,7 +605,6 @@ def total_pill_specs(entries, img_size, rates):
         y = min(max(y, 40), height - 12)
         specs.append((int(x), y if style else int(y), text, style))
     return specs
-
 
 def merge_scan_matches(ocr_matches, icon_matches):
     """Merge Ctrl+F's two passes into one value-sorted list.
@@ -1997,7 +2011,7 @@ class Overlay:
             totals = total_pill_specs(
                 ([("Inventory", inv_result, (0.82, 0.86), "gold")]
                  if inventory_only else
-                 [("Stash", result, (0.13, 0.78)),
+                 [("Stash", result, (0.13, 0.78), "stash"),
                   ("Inventory", inv_result, (0.82, 0.86), "gold")]),
                 img.size, ninja.rates)
             self._show_scan_results(
