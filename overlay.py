@@ -1541,15 +1541,36 @@ class Overlay:
         pass finds nothing, the other runs on the SAME screenshot
         — still one capture per keypress (GGG overlay rules).
         """
-        if self._scanning or self._stash_scanning:
-            return
-        self._scanning = True
-        self._stash_scanning = True
-        self.hide()  # don't OCR our own panel
-        # Small delay so the panel is gone before the screenshot; the
-        # "Scanning…" panel only appears AFTER the capture (see worker).
-        threading.Timer(0.15, lambda: threading.Thread(
-            target=self._smart_worker, daemon=True).start()).start()
+        # Clear stale pills/panel IMMEDIATELY on press, on the Tk
+        # main thread: hotkey callbacks run on another thread, and
+        # a withdraw issued there may not land before the capture
+        # — old pills then contaminate the screenshot/OCR and the
+        # scan "shows the wrong things" until refreshed (Pierre
+        # 2026-12-20). Capture starts only after the clear ran.
+        busy = self._scanning or self._stash_scanning
+        if not busy:
+            self._scanning = True
+            self._stash_scanning = True
+        def _clear_then_start():
+            self.hide()
+            self.labels.hide()
+            if busy:
+                print("[smart] press ignored, scan already running "
+                      "(old labels cleared)")
+                return
+            print("[smart] press, old labels cleared")
+            self.root.after(150, lambda: threading.Thread(
+                target=self._smart_worker, daemon=True).start())
+        try:
+            self.root.after(0, _clear_then_start)
+        except Exception:  # noqa: BLE001 - no Tk loop (tests)
+            if busy:
+                return
+            self.hide()
+            self.labels.hide()
+            threading.Timer(0.15, lambda: threading.Thread(
+                target=self._smart_worker, daemon=True).start()).start()
+        return
 
     # Back-compat names (old hotkey actions / tests).
     def scan_screen(self):
@@ -1592,22 +1613,50 @@ class Overlay:
                                        inventory_slots=len(inv_slots))
             print(f"[smart] mode={mode} stash_slots={len(stash_slots)} "
                   f"inventory={inventory} inv_slots={len(inv_slots)}")
+            # Workers return priced-match counts. Empty first pass
+            # falls back (existing); SPARSE first pass (1-2 priced
+            # despite many probe slots = likely wrong mode) retries
+            # the other pass on the SAME screenshot, but the retry
+            # only redraws if it prices >=3 — a sparse retry never
+            # overwrites the first result with something worse.
             if mode == "inventory":
-                if not self._stash_worker(img, stash_slots,
-                                          report_empty=False,
-                                          inventory_only=True):
+                priced = self._stash_worker(img, stash_slots,
+                                            report_empty=False,
+                                            inventory_only=True)
+                print(f"[smart] mode=inventory priced={priced}")
+                if not priced:
                     print("[smart] inventory pass empty, reward fallback")
                     self._scan_worker(img)
             elif mode == "stash":
-                if not self._stash_worker(img, stash_slots,
-                                          report_empty=False):
+                priced = self._stash_worker(img, stash_slots,
+                                            report_empty=False)
+                print(f"[smart] mode=stash priced={priced} "
+                      f"stash_slots={len(stash_slots)}")
+                if not priced:
                     print("[smart] stash pass empty, reward fallback")
                     self._scan_worker(img)
+                elif priced <= 2 and len(stash_slots) >= 12:
+                    print("[smart] stash pass sparse, reward retry "
+                          "(same screenshot)")
+                    retry = self._scan_worker(img, report_empty=False,
+                                              min_matches=3)
+                    print(f"[smart] reward retry priced={retry} "
+                          f"({'kept' if retry >= 3 else 'discarded, stash kept'})")
             else:
-                if not self._scan_worker(img, report_empty=False) \
-                        and len(stash_slots) >= 3:
+                priced = self._scan_worker(img, report_empty=False)
+                print(f"[smart] mode=reward priced={priced} "
+                      f"stash_slots={len(stash_slots)}")
+                if not priced and len(stash_slots) >= 3:
                     print("[smart] reward pass empty, stash fallback")
                     self._stash_worker(img, stash_slots)
+                elif 1 <= priced <= 2 and len(stash_slots) >= 6:
+                    print("[smart] reward pass sparse, stash retry "
+                          "(same screenshot)")
+                    retry = self._stash_worker(img, stash_slots,
+                                               report_empty=False,
+                                               min_matches=3)
+                    print(f"[smart] stash retry priced={retry} "
+                          f"({'kept' if retry >= 3 else 'discarded, reward kept'})")
         except Exception as e:  # noqa: BLE001 - panel must never hang
             self.show("Smart scan error",
                       f"Something went wrong: {e}\n"
@@ -1617,7 +1666,8 @@ class Overlay:
             self._scanning = False
             self._stash_scanning = False
 
-    def _scan_worker(self, img=None, report_empty=True):
+    def _scan_worker(self, img=None, report_empty=True,
+                     min_matches=1):
         """Reward/printed pass. Returns True if anything priced."""
         # Whole body guarded: any failure shows in the panel instead of
         # leaving it stuck on "Scanning…" (thread death = silent hang).
@@ -1739,9 +1789,15 @@ class Overlay:
             matches = merge_scan_matches(
                 ocr_matches,
                 icon_result["matches"] if icon_result else [])
-            if not matches:
+            if len(matches) < min_matches:
                 if not report_empty:
-                    return False  # smart-scan fallback will run
+                    # Empty, or sparse smart-scan retry: don't draw,
+                    # caller keeps the first pass's labels.
+                    return len(matches)
+                if not matches:
+                    pass
+                else:
+                    return len(matches)  # smart-scan fallback will run
                 if ocr_error and icon_error:
                     self.show("Screen scan unavailable",
                               f"{ocr_error}\n\n{icon_error}", auto_hide=True)
@@ -1810,7 +1866,7 @@ class Overlay:
                 totals = [(img.width // 2, img.height - 40, text)]
             self._show_scan_results(specs, unrec, totals,
                                     "Screen scan", "\n".join(lines))
-            return True
+            return len(matches)
         except Exception as e:  # noqa: BLE001 - panel must never hang
             self.show("Screen scan error",
                       f"Something went wrong: {e}\n"
@@ -1820,7 +1876,8 @@ class Overlay:
 
     # ---------------------------------------------------------- stash pass
     def _stash_worker(self, img=None, stash_slots=None,
-                      report_empty=True, inventory_only=False):
+                      report_empty=True, inventory_only=False,
+                      min_matches=1):
         """Stash+inventory pass. Returns True if anything priced.
 
         inventory_only: Ctrl+F with only the inventory open — skip
@@ -1990,6 +2047,13 @@ class Overlay:
             lines.append(f"Combined total: "
                          f"{format_total_price(combined, ninja.rates)} • {mode}")
             lines.append("Estimate only — Ctrl+E anything valuable to confirm.")
+            priced = (len(result["matches"]) if result else 0) \
+                + (len(inv_result["matches"]) if inv_result else 0)
+            if priced < min_matches and not report_empty \
+                    and not inventory_only:
+                # Sparse smart-scan retry: don't draw over the
+                # first pass unless clearly better (>= min_matches).
+                return priced
             # Labels + total-worth pills (stash bottom, inventory
             # bottom) by default; full panel only with
             # "show_scan_panel": true in config.json.
@@ -2020,11 +2084,14 @@ class Overlay:
                 "\n".join(lines))
             if inventory_only:
                 # Occupied-but-unpriced (rare gear) still counts as
-                # handled: no slow reward fallback for it.
-                return bool(inv_result and (inv_result["matches"]
-                                            or inv_result["occupied_cells"]))
-            return bool((result and result["matches"])
-                        or (inv_result and inv_result["matches"]))
+                # handled: no slow reward fallback for it. Report
+                # >=1 so smart scan doesn't fall back; priced count
+                # itself is in the log line above via matches.
+                if inv_result and inv_result["matches"]:
+                    return len(inv_result["matches"])
+                return 1 if inv_result and \
+                    inv_result["occupied_cells"] else 0
+            return priced
         except Exception as e:  # noqa: BLE001 - panel must never hang
             self.show("Stash scan error",
                       f"Something went wrong: {e}\n"
