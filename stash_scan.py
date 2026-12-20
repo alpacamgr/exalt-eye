@@ -102,7 +102,7 @@ UNIQUE_MULTI_MATCH_MARGIN = 0.14
 # with margin only 0.17, so it stays rejected.
 UNIQUE_FLASK_MATCH_THRESHOLD = 0.50
 UNIQUE_FLASK_MATCH_MARGIN = 0.28
-MANIFEST_VERSION = 5    # v5: Forgemarks (league resources) icons
+MANIFEST_VERSION = 6    # v6: force Forgemarks re-fetch (v5 partial)
 # Offset-refined matches (searching nearby positions for a better
 # alignment) can overfit — cut skill gems matched runes at 0.73-0.78
 # this way — so refined matches must clear a higher bar.
@@ -3351,6 +3351,18 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
         single_allowed = None
     hits = match_cells(occupied_cells, names, matrix, coarse,
                        allowed=single_allowed)
+    # Forgemarks bloodvials score 0.72-0.80 even perfectly aligned
+    # (dark art on navy), under the 0.75 bar -> inventory stacks
+    # unlabeled (181a). Second pass restricted to Forgemarks at
+    # 0.68 for unmatched cells only.
+    if template_meta and any(h is None for h in hits):
+        forge = [i for i in (single_allowed or range(len(names)))
+                 if template_meta[i].get("category") == "Forgemarks"]
+        if forge:
+            retry = match_cells(occupied_cells, names, matrix, coarse,
+                                threshold=0.68, allowed=forge)
+            hits = [h if h is not None else r
+                    for h, r in zip(hits, retry)]
     # Unmatched rects that get the expensive searches this pass.
     # Ghost-dim cells (empty navy / placeholder art, ~25% of
     # reward-window slots on a mostly-empty Favours grid) are
