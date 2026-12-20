@@ -4063,7 +4063,7 @@ def _rect_overlap(a, b) -> float:
 def scan_reward_window(img, names, matrix, price_lookup,
                        coarse=None, progress=None,
                        template_meta=None, cancel_event=None,
-                       time_budget: float = 2.5) -> dict:
+                       time_budget: float = 1.4) -> dict:
     """Icon-match any mechanic reward window.
 
     Same pipeline as the stash scan (navy slot detection, template
