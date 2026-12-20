@@ -529,7 +529,10 @@ def label_specs(slot_results, rates, highlight_best=False):
             text = "★ " + text
             color = "#ffd75e"
         x, y, w, h = s["rect"]
-        specs.append((x + w - 2, y + h - 2, text, color))
+        spec = (x + w - 2, y + h - 2, text, color)
+        if s.get("source") == "name":
+            spec += (13,)  # printed rows: bigger, not tiny/clipped
+        specs.append(spec)
     return specs
 
 
@@ -679,17 +682,21 @@ def printed_panel_detected(matches, img_width):
     ~32% with right-aligned text (rights within 200px — the panel
     right-aligns reward names). A lone ground label on the left of
     a map does not count, so map Ctrl+F pays no retry."""
-    rights = [m["rect"][0] + m["rect"][2] for m in matches or []
-              if m.get("rect") and m["rect"][0] < img_width * 0.32]
-    return len(rights) >= 2 and max(rights) - min(rights) <= 200
+    rows = [m for m in matches or [] if m.get("rect")
+            and m["rect"][0] < img_width * 0.20
+            and img_width * 0.16 <= m["rect"][0] + m["rect"][2]
+            <= img_width * 0.24]
+    rights = [m["rect"][0] + m["rect"][2] for m in rows]
+    # 1-2 row books (fe24 Farrul, e300 Vorana+Greater Exalted):
+    # right-aligned at the book's right edge (~0.21w) is enough;
+    # requiring >=3 sent them to stash/scenery (false 3.7 div).
+    return bool(rights) and max(rights) - min(rights) <= 200
 
 
 def should_skip_reward_icon(matches, img_width):
-    """Printed panel with >=3 OCR rows: icon geometry is pure
-    delay/false matches (video82: 2-3s geometry, matched=1 false
-    Opportunity, after OCR already had all 6 rows)."""
-    return len(matches or []) >= 3 and \
-        printed_panel_detected(matches, img_width)
+    """Printed panel (even 1-2 rows): icon geometry is pure
+    delay/false matches (video82/e300/fe24)."""
+    return bool(matches) and printed_panel_detected(matches, img_width)
 
 
 def should_ocr_retry(ocr_match_count, first_pass_seconds=None,
@@ -743,7 +750,7 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
     region (>72% width, same bound as REWARD_REGION) is ignored:
     inventory is Alt+F territory, Ctrl+F stars the reward panel.
     OCR pills in one printed list share ONE x column: anchor =
-    max text-right of the cluster + 96 (Pierre 2026-12-20,
+    max text-right + 36, capped inside panel (Pierre 2026-12-20,
     image-fe6652d4: Chaos pill right edge ~812 vs Exalted ~874
     because each anchored off its own OCR line end). Rows whose
     text-rights differ by >160px are separate lists/panels and
@@ -765,13 +772,13 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
         right = m["rect"][0] + m["rect"][2]
         if cluster and right - cluster_max > 160:
             for c in cluster:
-                anchors[id(c)] = min(cluster_max + 96, limit)
+                anchors[id(c)] = min(cluster_max + 36, img_width * 0.222, limit)
             cluster, cluster_max = [], None
         cluster.append(m)
         cluster_max = right if cluster_max is None else max(cluster_max,
                                                             right)
     for c in cluster:
-        anchors[id(c)] = min(cluster_max + 96, limit)
+        anchors[id(c)] = min(cluster_max + 36, img_width * 0.222, limit)
     for m in printed:
         x, y, w, h = m["rect"]
         ocr_names.add(m["name"])
@@ -960,8 +967,10 @@ class LabelOverlay:
             c = self.canvas
             c.delete("all")
             font = ("Segoe UI", 11, "bold")
-            for x, y, text, color in specs:
-                tid = c.create_text(x, y, text=text, font=font,
+            for spec in specs:
+                x, y, text, color = spec[:4]
+                sfont = ("Segoe UI", spec[4], "bold") if len(spec) > 4 else font
+                tid = c.create_text(x, y, text=text, font=sfont,
                                     anchor="se", fill=color)
                 bbox = c.bbox(tid)
                 if bbox:
@@ -1308,7 +1317,9 @@ class Overlay:
                 self.show(title, "Fetching icon list from poe.ninja…")
         manifest = ensure_icons(self.cfg["league"], progress)
         if self._templates is None or \
-                len(self._templates[0]) != len(manifest["items"]):
+                len(self._templates[0]) != len(manifest["items"]) or \
+                getattr(self, "_templates_version", None) != manifest.get("version"):
+            self._templates_version = manifest.get("version")
             self.show(title, "Preparing icon templates…")
             self._templates = load_templates_with_meta(manifest)
             names, _matrix, _coarse, metas = self._templates
