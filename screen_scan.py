@@ -133,7 +133,48 @@ def _normalized_name_index(name_index: dict):
     return norm_names, by_first_word
 
 
-def match_lines(lines: list[str], name_index: dict,
+def group_ocr_boxes(boxes: list[tuple]) -> list[tuple]:
+    """Group per-word OCR boxes into text lines [(text,x,y,w,h)].
+
+    Windows OCR returns WORDS, not lines (2026-12-20 Runeshape bug:
+    "1x / Perfect / Chaos / Orb" as separate words never matched the
+    multi-word item name, Ctrl+F said Nothing priced found). Cluster
+    by vertical centre, split on large horizontal gaps (separate UI
+    panels on the same row), dedupe tile-overlap repeats."""
+    words=[]
+    for text,x,y,w,h in boxes or []:
+        text=(text or "").strip()
+        if not text: continue
+        if any(text==t and abs(x-x0)<6 and abs(y-y0)<6 for t,x0,y0,_,_ in words):
+            continue
+        words.append((text,float(x),float(y),float(w),float(h)))
+    words.sort(key=lambda b:(b[2]+b[4]/2,b[1]))
+    lines=[]
+    for word in words:
+        text,x,y,w,h=word; cy=y+h/2
+        placed=False
+        for line in lines:
+            ly=line[2]+line[4]/2
+            if abs(cy-ly) <= max(8.0,0.6*max(h,line[4])):
+                # same row: join unless a big panel gap separates them
+                gap=x-(line[1]+line[3])
+                if gap <= max(90.0,4*max(h,line[4])):
+                    line[0].append(word)
+                    x0=min(line[1],x); y0=min(line[2],y)
+                    line[3]=max(line[1]+line[3],x+w)-x0
+                    line[4]=max(line[2]+line[4],y+h)-y0
+                    line[1],line[2]=x0,y0
+                    placed=True; break
+        if not placed:
+            lines.append([[word],x,y,w,h])
+    out=[]
+    for ws,x,y,w,h in lines:
+        ws.sort(key=lambda b:b[1])
+        out.append((" ".join(b[0] for b in ws),x,y,w,h))
+    return sorted(out,key=lambda b:(b[2],b[1]))
+
+
+def match_lines(lines: list, name_index: dict,
                 threshold: float = 0.82) -> list[dict]:
     """Match OCR lines against known item names.
 
@@ -143,7 +184,10 @@ def match_lines(lines: list[str], name_index: dict,
     norm_names, by_first_word = _normalized_name_index(name_index)
 
     found: dict[str, dict] = {}
-    for raw in lines:
+    for entry in lines:
+        # entries may be plain strings or (text,x,y,w,h) line boxes
+        raw, rect = (entry[0], tuple(entry[1:5])) if isinstance(
+            entry,(tuple,list)) else (entry,None)
         if not raw or len(raw.strip()) < 4:
             continue
         cleaned, count = _extract_count(raw.strip())
@@ -194,7 +238,8 @@ def match_lines(lines: list[str], name_index: dict,
         prev = found.get(name)
         if prev is None or count > prev["count"]:
             found[name] = {"name": name, "count": count,
-                           "unit_value": value, "total": value * count}
+                           "unit_value": value, "total": value * count,
+                           "rect": rect}
     return sorted(found.values(), key=lambda r: -r["total"])
 
 
@@ -530,9 +575,14 @@ def ocr_image_boxes(img, timeout: float = OCR_TIMEOUT_SECONDS + 10,
     return result.get("boxes", [])
 
 
+def ocr_image_line_boxes(img, lossless: bool = False) -> list[tuple]:
+    """OCR -> grouped text lines [(text,x,y,w,h)] (words joined)."""
+    return group_ocr_boxes(ocr_image_boxes(img, lossless=lossless))
+
+
 def ocr_image(img, lossless: bool = False) -> list[str]:
-    """OCR an already-captured image. Returns raw OCR text words."""
-    return [text for text, *_ in ocr_image_boxes(img, lossless=lossless)]
+    """OCR an already-captured image. Returns grouped text lines."""
+    return [text for text, *_ in ocr_image_line_boxes(img, lossless=lossless)]
 
 
 def scan_screen_text() -> list[str]:

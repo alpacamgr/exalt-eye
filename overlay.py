@@ -34,7 +34,7 @@ from item_parser import parse_item
 from price_sources import (NinjaClient, RateLimited, TradeClient,
                            TradeUnavailable, format_price, price_age_text)
 from screen_scan import ScanUnavailable, build_name_index, capture_screen, \
-    match_lines, ocr_image
+    match_lines, ocr_image_line_boxes
 from stash_scan import (DEBUG_PATH, StashScanUnavailable,
                         _load_manifest, _manifest_fresh, detect_slots,
                         ensure_icons, grid_from_config,
@@ -587,7 +587,8 @@ def merge_scan_matches(ocr_matches, icon_matches):
         for m in matches or []:
             entry = {"name": m["name"], "count": m["count"],
                      "unit_value": m["unit_value"],
-                     "total": m["total"], "source": source}
+                     "total": m["total"], "source": source,
+                     "rect": m.get("rect")}
             prev = merged.get(m["name"])
             if prev is None or entry["total"] > prev["total"]:
                 merged[m["name"]] = entry
@@ -1381,7 +1382,7 @@ class Overlay:
             def run_ocr():
                 _ot0 = time.monotonic()
                 try:
-                    ocr_lines = ocr_image(img)
+                    ocr_lines = ocr_image_line_boxes(img)
                     ocr_state["seconds"] = time.monotonic() - _ot0
                     if (self._name_index is None
                             or self._name_index[0] != ninja.fetched_at):
@@ -1491,8 +1492,21 @@ class Overlay:
                          else [])
                 print(f"[labels] {len(specs)} reward label specs from "
                       f"{len(icon_result['slots'])} slots")
+            if not specs and self.cfg.get("stash_labels", True):
+                # Printed-name hits (Runeshape Combinations, trade,
+                # tooltips): price pill right of each matched line,
+                # best starred. Anchor is bottom-right, so offset
+                # past the text or the pill covers the name.
+                ocr_slots = []
+                for m in matches:
+                    if m.get("source") == "name" and m.get("rect"):
+                        x, y, w, h = m["rect"]
+                        ocr_slots.append({**m, "rect": (
+                            min(x + w + 96, img.width - 4), y, 0, h)})
+                specs = label_specs(ocr_slots, ninja.rates,
+                                    highlight_best=True)
             if not specs and not self.cfg.get("show_scan_panel", False):
-                # OCR-only hit (trade window/tooltip) or labels off:
+                # OCR-only hit without positions, or labels off:
                 # one best-pick pill so the scan still answers.
                 text = f"★ {best['name']}"
                 if best["count"] > 1:
