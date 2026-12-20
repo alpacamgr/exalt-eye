@@ -672,21 +672,38 @@ def printed_panel_detected(matches, img_width):
     return len(rights) >= 2 and max(rights) - min(rights) <= 200
 
 
-def should_ocr_retry(ocr_match_count, first_pass_seconds,
-                     printed_panel=False):
-    """Left-panel OCR retry gate (video ea91...: second Ctrl+F on
-    the same Runeshape panel found nothing — full-screen OCR
-    intermittently drops the small row text). Retry when the first
-    pass found no printed names, or when it found a printed list
-    (video 4ca617...: many rows — a partial drop would leave a
-    non-skill row unpriced with no recovery, since the old gate
-    only fired on zero hits; retry results are merged per-row).
-    Only when the first pass was fast (Pierre's logs: 0.31-0.42s);
-    a slow first pass means a struggling machine, don't pile on.
-    The retry itself is one bounded crop OCR; the icon pass is
-    already cancelled by then, so it costs OCR time only."""
-    return (ocr_match_count == 0 or printed_panel) \
-        and (first_pass_seconds or 0) <= 2.5
+def should_ocr_retry(ocr_match_count, first_pass_seconds=None,
+                     printed_panel=False, left_match=False):
+    """Left-panel OCR retry gate. Retry when the first pass found
+    no printed names, a printed list, or even ONE left-panel row
+    (a partial read of a printed list: 1 of 3 Runeshape rows).
+    NO slow-first-pass veto (video 81a4f854, 2026-12-20: repeated
+    Ctrl+F on a static 3-row Runeshape panel priced nothing and
+    fell back to a false stash total, then suddenly worked —
+    a first pass slowed past 2.5s by the parallel icon pass
+    skipped the only recovery). The retry is bounded crops in
+    parallel with / after cancelling the icon pass, so a slow
+    machine pays seconds, not a wrong answer. first_pass_seconds
+    kept for call-site compatibility."""
+    return ocr_match_count == 0 or printed_panel or left_match
+
+
+def stash_fallback_plausible(stash_slots, img_width, img_height,
+                             inventory_present=False):
+    """True if reward-empty -> stash fallback is believable.
+
+    The stash probe also fires on scenery (video 81a4f854:
+    12-17 slots from fire right of the Runeshape panel and the
+    life-orb area, x>760 or y>1036 at 3440x1440); falling back
+    on those drew a false "Stash: 0.12 ex" total with no row
+    pills, masking the OCR miss. A real stash tab has slots
+    INSIDE the panel box (x < 0.20w, y < 0.72h) or the inventory
+    panel open beside it. Pure — unit tested."""
+    if inventory_present:
+        return True
+    inside = [r for r in stash_slots or []
+              if r[0] < img_width * 0.20 and r[1] < img_height * 0.72]
+    return len(inside) >= 6
 
 
 def use_icon_result(ocr_match_count, icon_match_count):
@@ -1646,9 +1663,17 @@ class Overlay:
                 priced = self._scan_worker(img, report_empty=False)
                 print(f"[smart] mode=reward priced={priced} "
                       f"stash_slots={len(stash_slots)}")
-                if not priced and len(stash_slots) >= 3:
+                if not priced and stash_fallback_plausible(
+                        stash_slots, img.width, img.height, inventory):
                     print("[smart] reward pass empty, stash fallback")
                     self._stash_worker(img, stash_slots)
+                elif not priced:
+                    # Scenery slots only (Runeshape fire/life orb):
+                    # a stash fallback would draw a false total.
+                    # Report empty honestly instead.
+                    print("[smart] reward pass empty, no plausible "
+                          "stash panel; not falling back")
+                    self._scan_worker(img, report_empty=True)
                 elif 1 <= priced <= 2 and len(stash_slots) >= 6:
                     print("[smart] reward pass sparse, stash retry "
                           "(same screenshot)")
@@ -1715,7 +1740,11 @@ class Overlay:
                     if should_ocr_retry(
                             len(ocr_state["matches"]), first_seconds,
                             printed_panel_detected(
-                                ocr_state["matches"], img.width)):
+                                ocr_state["matches"], img.width),
+                            left_match=any(
+                                m.get("rect")
+                                and m["rect"][0] < img.width * 0.32
+                                for m in ocr_state["matches"])):
                         # Full-screen OCR intermittently drops small
                         # printed rows (Runeshape Divine Orb, video
                         # ea91...; partial drops in many-row panels,
@@ -1724,20 +1753,29 @@ class Overlay:
                         # merged per-row with the first pass so a
                         # row either pass read gets its pill.
                         _rt0 = time.monotonic()
-                        try:
-                            retry_lines = ocr_left_panel_retry_lines(img)
-                            ocr_state["matches"] = merge_ocr_matches(
-                                ocr_state["matches"],
-                                match_lines(retry_lines,
-                                            self._name_index[1]))
-                            print(f"[ocr] left-panel retry: "
-                                  f"{len(ocr_state['matches'])} printed "
-                                  f"hits in "
-                                  f"{time.monotonic() - _rt0:.2f}s")
-                        except Exception as e:  # noqa: BLE001
-                            # Retry is best-effort; first-pass result
-                            # and the icon pass still stand.
-                            print(f"[ocr] left-panel retry failed: {e!r}")
+                        # BOTH crop variants, merged per-row: the
+                        # thresholded crop intermittently reads
+                        # nothing on a static panel (video
+                        # 81a4f854); the gray crop is an
+                        # independent look. Either variant failing
+                        # (timeout) must not lose the other.
+                        for _variant in ("threshold", "gray"):
+                            try:
+                                retry_lines = \
+                                    ocr_left_panel_retry_lines(
+                                        img, variant=_variant)
+                                ocr_state["matches"] = merge_ocr_matches(
+                                    ocr_state["matches"],
+                                    match_lines(retry_lines,
+                                                self._name_index[1]))
+                                print(f"[ocr] left-panel retry "
+                                      f"({_variant}): "
+                                      f"{len(ocr_state['matches'])} "
+                                      f"printed hits in "
+                                      f"{time.monotonic() - _rt0:.2f}s")
+                            except Exception as e:  # noqa: BLE001
+                                print(f"[ocr] left-panel retry "
+                                      f"({_variant}) failed: {e!r}")
                     ocr_state["seconds"] = time.monotonic() - _ot0
                     if ocr_state["matches"]:
                         # Printed panel: cancel remaining icon
