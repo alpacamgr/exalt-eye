@@ -64,15 +64,41 @@ _COUNT_RE = re.compile(
 _NON_WORD_RE = re.compile(r"[^a-z0-9 ]+")
 
 
+_APOSTROPHE_RE = re.compile(r"['’‘`´ʼʹ′]")
+
+
 def _normalize(text: str) -> str:
     """Lowercase, drop punctuation/apostrophes, collapse spaces.
 
     Apostrophes matter: poe.ninja slug names lose them ("Tecrods Gaze")
-    while OCR reads the real in-game text ("Tecrod's Gaze").
+    while OCR reads the real in-game text ("Tecrod's Gaze"). Windows
+    OCR also returns curly/backtick variants ("Jeweller`s Orb",
+    image-a796ad50 Greater Jeweller's Orb row missing its pill) —
+    every apostrophe-like glyph joins the word instead of splitting
+    it into "jeweller s".
     """
-    text = text.lower().replace("'", "").replace("’", "")
+    text = _APOSTROPHE_RE.sub("", text.lower())
     text = _NON_WORD_RE.sub(" ", text)
     return " ".join(text.split())
+
+
+def _possessive_alias(name: str) -> str:
+    """Normalized name with possessive 's removed, or '' if none.
+
+    OCR often splits/drops the possessive ("Greater Jeweller ’s
+    Orb", "Greater Jeweller Orb"); the index name normalizes to
+    "greater jewellers orb", which is not a substring of either.
+    The alias "greater jeweller orb" is."""
+    words = []
+    changed = False
+    for word in name.split():
+        norm = _normalize(word)
+        if _APOSTROPHE_RE.search(word) and norm.endswith("s") \
+                and len(norm) > 2:
+            norm = norm[:-1]
+            changed = True
+        words.append(norm)
+    return " ".join(words) if changed else ""
 
 
 def build_name_index(categories: dict) -> dict:
@@ -118,6 +144,9 @@ def _normalized_name_index(name_index: dict):
         norm = _normalize(name)
         if len(norm) >= 4:
             norm_names.append((norm, name, value))
+            alias = _possessive_alias(name)
+            if alias and alias != norm and len(alias) >= 4:
+                norm_names.append((alias, name, value))
     # Longest first so "Greater Exalted Orb" beats "Exalted Orb" when
     # both are substrings of the same line.
     norm_names.sort(key=lambda t: -len(t[0]))
@@ -240,14 +269,54 @@ def match_lines(lines: list, name_index: dict,
         hit = None  # (display_name, unit_value)
         # 1) Exact substring (word-boundary padded) — the common case for
         #    reward/trade windows where the name sits inside a longer line.
-        padded = f" {norm_line} "
-        candidates = [e for w in set(norm_line.split())
+        #    Also try the line with a standalone possessive "s" token
+        #    removed: OCR splits "Jeweller's" into "Jeweller ’s", which
+        #    normalizes to "jeweller s" and matches neither the index
+        #    name ("jewellers") nor its possessive alias ("jeweller")
+        #    as a substring (image-a796ad50).
+        line_variants = [norm_line]
+        tokens = norm_line.split()
+        if "s" in tokens:
+            line_variants.append(
+                " ".join(t for t in tokens if t != "s"))
+        candidates = [e for w in set(tokens)
                       for e in by_first_word.get(w, ())]
         candidates.sort(key=lambda t: -len(t[0]))
-        for norm_name, name, value in candidates:
-            if f" {norm_name} " in padded:
-                hit = (name, value)
+        for variant in line_variants:
+            padded = f" {variant} "
+            for norm_name, name, value in candidates:
+                if f" {norm_name} " in padded:
+                    hit = (name, value)
+                    break
+            if hit is not None:
                 break
+        # 1b) Token-window fuzzy: name inside a longer grouped line
+        #     with a small OCR misread ("greater jeweler orb" plus
+        #     panel text) — whole-line fuzzy below can never clear
+        #     the threshold once extra words dilute the ratio.
+        #     Candidates share an exact first word with the line;
+        #     windows are the name's token count, bar is strict.
+        if hit is None and len(tokens) >= 2:
+            best_ratio, best = 0.88, None
+            for norm_name, name, value in candidates:
+                ntok = norm_name.split()
+                if len(ntok) < 2:
+                    continue
+                for variant in line_variants:
+                    vtokens = variant.split()
+                    if len(ntok) > len(vtokens):
+                        continue
+                    for i in range(len(vtokens) - len(ntok) + 1):
+                        if vtokens[i] != ntok[0]:
+                            continue
+                        window = " ".join(vtokens[i:i + len(ntok)])
+                        sm = SequenceMatcher(None, window, norm_name)
+                        if sm.quick_ratio() < best_ratio:
+                            continue
+                        ratio = sm.ratio()
+                        if ratio >= best_ratio:
+                            best_ratio, best = ratio, (name, value)
+            hit = best
         # 2) Fuzzy whole-line match for OCR misreads ("Divine 0rb").
         #    Length prune first: ratio <= 2*min/(len sum), so names far
         #    from the line length can never reach the threshold.
