@@ -1,24 +1,15 @@
-# keyboard: global hotkeys + sending the Ctrl+C copy keystroke.
-keyboard>=0.13.5
-# Pillow: one-shot screenshot (ImageGrab) for the Ctrl+F screen scan.
+# Exalt Eye — Linux alpha dependencies.
+# System packages also required (see README): python3-tk (Tkinter)
+# and the tesseract binary (OCR engine; pytesseract is only a wrapper).
 Pillow>=10.0
-# Windows built-in OCR (Windows.Media.Ocr) for the screen scan, via the
-# pywinrt split packages — no separate Tesseract install needed.
-# (The old monolithic `winsdk` package stops at Python 3.12, so it cannot
-# be used on Python 3.13+; these winrt-* packages replace it. All four are
-# needed: the OCR module imports Globalization + Graphics.Imaging, and
-# Imaging imports Storage.Streams. Their shared winrt-runtime dependency
-# is pulled in automatically and has wheels for Python 3.11-3.15.)
-# Windows-only packages, hence the platform markers.
-winrt-windows-media-ocr>=4!10.0.28000.3231; sys_platform == "win32"
-winrt-windows-graphics-imaging>=4!10.0.28000.3231; sys_platform == "win32"
-winrt-windows-storage-streams>=4!10.0.28000.3231; sys_platform == "win32"
-winrt-windows-globalization>=4!10.0.28000.3231; sys_platform == "win32"
-# numpy: icon template matching for the Ctrl+G stash scan.
-# (Verified 2026-12-19: numpy 2.5.5 ships cp315 win_amd64 wheels.)
 numpy>=2.0
-# Everything else (UI, HTTP, JSON) is Python stdlib.
-# pytesseract: last-resort OCR fallback if Windows OCR returns 0 words.
-# Pure-Python wheel (cp315-safe); ALSO needs the Tesseract binary:
-# https://github.com/UB-Mannheim/tesseract/wiki
+# Screenshot: mss (X11). Pillow ImageGrab + grim/gnome-screenshot/
+# spectacle are fallbacks in platform_linux.py.
+mss>=9.0
+# Global hotkeys, sending Ctrl+C, click-to-hide (X11/XWayland).
+pynput>=1.7
+# X11 input-shape click-through for label pills (pynput pulls this
+# in on Linux anyway; listed explicitly because we import it).
+python-xlib>=0.33; sys_platform == "linux"
+# OCR wrapper around the distro tesseract binary.
 pytesseract>=0.3.13

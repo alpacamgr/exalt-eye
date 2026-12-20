@@ -14,12 +14,12 @@ How it works:
   "show_scan_panel": true in config.json restores the full panel.
   No constant screenshots, no memory reading.
 
-Run:  python overlay.py        (see README.md)
+Run:  ./run.sh   (Linux alpha; see README.md)
 """
 from __future__ import annotations
 
-import ctypes
 import json
+import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -28,7 +28,12 @@ import tkinter as tk
 import webbrowser
 from pathlib import Path
 
-import keyboard  # global hotkeys + sending Ctrl+C
+from platform_linux import (GlobalClickWatcher, PynputHotkeyBackend,
+                            make_click_through, read_clipboard,
+                            session_type)
+
+# Global hotkeys + sending Ctrl+C (pynput, X11/XWayland).
+hotkey_backend = PynputHotkeyBackend()
 
 from item_parser import parse_item
 from price_sources import (NinjaClient, RateLimited, TradeClient,
@@ -220,7 +225,7 @@ def hotkey_warnings(combo: str, config_key: str = "") -> list:
     if combo == "alt+f4":
         warns.append("Alt+F4 closes the focused window.")
     if combo.startswith("win+"):
-        warns.append("Win combos are often reserved by Windows.")
+        warns.append("Super/Win combos are often reserved by the desktop.")
     if combo == "esc" and config_key != "hotkey_hide":
         warns.append("Esc also closes game windows/menus.")
     if "+" not in combo and len(combo) == 1 and combo.isalnum():
@@ -307,7 +312,7 @@ def combo_from_tk_event(keysym: str, state: int):
     if state & 0x40:
         mods.append("win")
     # Shifted punctuation reports the shifted glyph; keep the base
-    # key so the bind matches what `keyboard` sees.
+    # key so the bind matches what pynput sees.
     shifted = {"!": "1", "@": "2", "#": "3", "$": "4", "%": "5",
                "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
                "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\",
@@ -380,96 +385,6 @@ def should_hide_on_click(now: float, armed_at, x: int, y: int,
         if bx <= x < bx + bw and by <= y < by + bh:
             return False
     return True
-
-
-class GlobalClickWatcher:
-    """Windows WH_MOUSE_LL hook reporting mouse-button presses.
-
-    Observe-only: the callback always forwards via CallNextHookEx, so
-    clicks are never blocked or delayed beyond a trivial check, and
-    nothing is sent to the game. Injected (synthetic) clicks are
-    ignored. No-op off Windows. Runs its own message-loop thread."""
-
-    _DOWN_MESSAGES = (0x0201, 0x0204, 0x0207, 0x020B)  # L/R/M/X down
-    _LLMHF_INJECTED = 0x1
-
-    def __init__(self, callback):
-        self._callback = callback
-        self._hook = None
-        self._proc = None  # keep alive for the hook's lifetime
-
-    def start(self) -> bool:
-        if sys.platform != "win32":
-            return False
-        threading.Thread(target=self._run, daemon=True,
-                         name="click-watcher").start()
-        return True
-
-    def _run(self):
-        try:
-            user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-        except Exception as e:  # noqa: BLE001 - feature just stays off
-            print(f"[auto-hide] click watcher unavailable: {e!r}")
-            return
-
-        class POINT(ctypes.Structure):
-            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
-        class MSLLHOOKSTRUCT(ctypes.Structure):
-            _fields_ = [("pt", POINT),
-                        ("mouseData", ctypes.c_uint32),
-                        ("flags", ctypes.c_uint32),
-                        ("time", ctypes.c_uint32),
-                        ("dwExtraInfo", ctypes.c_size_t)]
-
-        class MSG(ctypes.Structure):
-            _fields_ = [("hwnd", ctypes.c_void_p),
-                        ("message", ctypes.c_uint),
-                        ("wParam", ctypes.c_size_t),
-                        ("lParam", ctypes.c_ssize_t),
-                        ("time", ctypes.c_uint32),
-                        ("pt", POINT)]
-
-        hookproc = ctypes.WINFUNCTYPE(
-            ctypes.c_ssize_t, ctypes.c_int,
-            ctypes.c_size_t, ctypes.c_ssize_t)
-        user32.CallNextHookEx.restype = ctypes.c_ssize_t
-        user32.CallNextHookEx.argtypes = [
-            ctypes.c_void_p, ctypes.c_int,
-            ctypes.c_size_t, ctypes.c_ssize_t]
-        user32.SetWindowsHookExW.restype = ctypes.c_void_p
-        user32.SetWindowsHookExW.argtypes = [
-            ctypes.c_int, hookproc, ctypes.c_void_p, ctypes.c_uint]
-        kernel32.GetModuleHandleW.restype = ctypes.c_void_p
-        kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
-
-        def proc(n_code, w_param, l_param):
-            try:
-                if n_code >= 0 and w_param in self._DOWN_MESSAGES:
-                    info = ctypes.cast(
-                        l_param,
-                        ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                    if not info.flags & self._LLMHF_INJECTED:
-                        self._callback(info.pt.x, info.pt.y)
-            except Exception:  # noqa: BLE001 - never break the hook
-                pass
-            return user32.CallNextHookEx(
-                self._hook, n_code, w_param, l_param)
-
-        self._proc = hookproc(proc)
-        self._hook = user32.SetWindowsHookExW(
-            14, self._proc, kernel32.GetModuleHandleW(None), 0)
-        if not self._hook:
-            print("[auto-hide] click watcher hook failed; "
-                  "click-to-hide off (Esc still works)")
-            return
-        print("[auto-hide] click watcher active "
-              "(scan results hide on click)")
-        msg = MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
 
 
 # --------------------------------------------------------------------------
@@ -724,194 +639,133 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
     return slots
 
 
-def _set_dpi_awareness():
-    """Per-monitor DPI awareness BEFORE any Tk window exists.
+def _log_display_session():
+    """Print session/scaling diagnostics (Linux alpha).
 
-    Without it, on a scaled display tkinter coordinates are virtualized
-    (e.g. 2752x1152 at 125%) while screenshots/slot rects are physical
-    pixels (3440x1440) — label pills land off-slot or off-screen and
-    the fullscreen label window doesn't cover the game. Pierre's
-    labels printed "shown 3440x1440" but were invisible (2026-12-19)."""
+    There is no DPI-awareness call to make: Tk coordinates are X11
+    pixels, screenshot pixels must match them 1:1. Fractional
+    scaling (125%/150%) breaks that match — README asks for 100%
+    scaling on the game monitor for the alpha."""
+    kind = session_type() or "unknown"
+    print(f"[display] session={kind} "
+          f"DISPLAY={os.environ.get('DISPLAY', '')!r} "
+          f"WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY', '')!r}")
+    if kind == "wayland":
+        print("[display] Wayland: global hotkeys/clicks, silent "
+              "screenshot, window positioning and click-through "
+              "are restricted by design — X11 session recommended.")
+
+
+def _safe_attr(win, name, value):
+    """win.attributes() that never raises (Wayland Tk rejects some)."""
     try:
-        import ctypes
-        try:
-            # PROCESS_PER_MONITOR_DPI_AWARE = 2 (Win 8.1+)
-            ctypes.windll.shcore.SetProcessDpiAwareness(2)
-            print("[labels] DPI awareness: per-monitor")
-            return
-        except Exception:
-            pass
-        ctypes.windll.user32.SetProcessDPIAware()
-        print("[labels] DPI awareness: system")
-    except Exception as e:  # noqa: BLE001 - non-Windows / old Windows
-        print(f"[labels] DPI awareness not set: {e!r}")
+        win.attributes(name, value)
+        return True
+    except Exception:  # noqa: BLE001 - cosmetic only
+        return False
+
+
+def pill_window_rect(spec_x, spec_y, width, height):
+    """Top-left (x, y) for a label pill window: RIGHT edge pinned to
+    spec_x + 4 and bottom to spec_y + 1, so printed-list pills share
+    one right pixel column regardless of text width (same geometry
+    as the Windows canvas pills). Pure."""
+    return (round(spec_x + 4 - width), round(spec_y + 1 - height))
 
 
 class LabelOverlay:
-    """Transparent click-through fullscreen canvas for slot labels.
+    """Price labels as small borderless pill windows (Linux).
 
-    Windows: magenta color-key transparency + WS_EX_TRANSPARENT /
-    WS_EX_NOACTIVATE via ctypes so labels never block clicks or steal
-    focus from the game. The window is created lazily at first draw
-    and mapped BEFORE items are drawn: creating it withdrawn at
-    startup and applying click-through styles to an unmapped window
-    left it invisible on Pierre's PC (2026-12-19) even though the
-    console said "label window shown"."""
-
-    KEY = "#ff00ff"  # transparency color key (never used in labels)
+    The Windows build draws on one fullscreen color-keyed canvas;
+    Tk on Linux has no -transparentcolor, so each label/total is
+    its own tiny always-on-top Toplevel sized to its text. X11
+    input-shape click-through is applied best-effort (python-xlib);
+    without it a pill blocks clicks only on its own rectangle and
+    Esc/click-to-hide clears everything. On native Wayland the
+    compositor may ignore positioning/topmost entirely — X11 is
+    the supported alpha setup."""
 
     def __init__(self, root):
         self.root = root
-        self.win = None
-        self.canvas = None
+        self._windows = []
+        self._click_through_warned = False
 
-    def _ensure_window(self):
-        if self.win is not None:
-            return
+    def _pill(self, text, color, font, right_x, bottom_y,
+              border_width=1, pad_x=4, fixed_height=None,
+              center_x=None, center_y=None):
         win = tk.Toplevel(self.root)
         win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        win.geometry(f"{win.winfo_screenwidth()}x"
-                     f"{win.winfo_screenheight()}+0+0")
-        self.canvas = tk.Canvas(win, bg=self.KEY, highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
-        self.win = win
-        # Map first, THEN color-key + click-through: attributes and
-        # ex-styles applied to a withdrawn window don't reliably stick.
-        win.deiconify()
+        _safe_attr(win, "-topmost", True)
+        label = tk.Label(win, text=text, font=font, fg=color,
+                         bg="#14100c", padx=pad_x, pady=0,
+                         highlightthickness=border_width,
+                         highlightbackground="#c8a24a",
+                         highlightcolor="#c8a24a", borderwidth=0)
+        label.pack()
         win.update_idletasks()
-        try:
-            win.attributes("-transparentcolor", self.KEY)
-        except tk.TclError as e:
-            print(f"[labels] transparentcolor failed: {e!r}")
-        self._click_through()
-        print(f"[labels] window created: screen "
-              f"{win.winfo_screenwidth()}x{win.winfo_screenheight()}, "
-              f"tk scaling={win.tk.call('tk', 'scaling')}")
-
-    def _hwnd(self):
-        import ctypes
-        hwnd = self.win.winfo_id()
-        parent = ctypes.windll.user32.GetParent(hwnd)
-        return parent or hwnd
-
-    def _click_through(self):
-        try:
-            import ctypes
-            from ctypes import wintypes
-            user32 = ctypes.windll.user32
-            hwnd = self._hwnd()
-            GWL_EXSTYLE = -20
-            WS_EX_LAYERED = 0x00080000
-            WS_EX_TRANSPARENT = 0x00000020
-            WS_EX_NOACTIVATE = 0x08000000
-            # 64-bit correct: SetWindowLongW truncates the pointer-sized
-            # value; use the Ptr variant with explicit signatures.
-            user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND,
-                                                 ctypes.c_int]
-            user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND,
-                                                 ctypes.c_int,
-                                                 ctypes.c_ssize_t]
-            style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-            user32.SetWindowLongPtrW(
-                hwnd, GWL_EXSTYLE,
-                style | WS_EX_LAYERED | WS_EX_TRANSPARENT
-                | WS_EX_NOACTIVATE)
-            # Force topmost in the Win32 z-order too (tk -topmost alone
-            # can lose to a borderless-fullscreen game).
-            HWND_TOPMOST = -1
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE = 0x2, 0x1, 0x10
-            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-        except Exception as e:  # noqa: BLE001 - labels still work
-            print(f"[labels] click-through setup failed: {e!r} "
-                  "(labels still draw; Esc hides them)")
+        width = win.winfo_reqwidth()
+        height = fixed_height or win.winfo_reqheight()
+        if center_x is not None:
+            x = round(center_x - width / 2)
+            y = round(center_y - height / 2)
+        else:
+            x, y = pill_window_rect(right_x, bottom_y, width, height)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        win.deiconify()
+        win.lift()
+        _safe_attr(win, "-topmost", True)
+        win.update_idletasks()
+        if not make_click_through(win) and \
+                not self._click_through_warned:
+            self._click_through_warned = True
+            print("[labels] click-through unavailable (Wayland or "
+                  "no python-xlib); pills block only their own "
+                  "rectangle, Esc hides them")
+        self._windows.append(win)
+        return win
 
     def draw(self, specs, unrecognized_rects=(), totals=()):
         print(f"[labels] drawing {len(specs)} price labels; "
               f"first specs: {specs[:3]}")
         try:
-            self._ensure_window()
-            self.win.geometry(f"{self.win.winfo_screenwidth()}x"
-                              f"{self.win.winfo_screenheight()}+0+0")
-            self.win.deiconify()
-            self.win.update_idletasks()
-            try:
-                self.win.attributes("-transparentcolor", self.KEY)
-            except tk.TclError:
-                pass
-            c = self.canvas
-            c.delete("all")
-            font = ("Segoe UI", 11, "bold")
+            self.hide()
+            font = ("DejaVu Sans", 11, "bold")
             for x, y, text, color in specs:
-                tid = c.create_text(x, y, text=text, font=font,
-                                    anchor="se", fill=color)
-                bbox = c.bbox(tid)
-                if bbox:
-                    pill = c.create_rectangle(
-                        *label_pill_rect(bbox, x),
-                        fill="#14100c", outline="#c8a24a", width=1)
-                    c.tag_lower(pill, tid)
+                self._pill(text, color, font, x, y)
             for x, y, w, h in unrecognized_rects:
-                c.create_text(x + w - 4, y + h - 2, text="?",
-                              font=font, anchor="se", fill="#8a7f68")
-            # Total-worth pills: bigger, gold text — the Alt+F
-            # headline numbers. Unstyled: 16pt, box sized to the
-            # text, (x, y) = text bottom anchor. Styled
-            # (font_size, box_height) — the inventory pill beside
-            # the gold counter: (x, y) = box CENTER, box exactly
-            # box_height tall (same height as the gold counter
-            # box), 1px border like the gold box, font sized to
-            # fit inside it.
-            total_font = ("Segoe UI", 16, "bold")
+                self._pill("?", "#8a7f68", font, x + w - 4, y + h - 2)
+            total_font = ("DejaVu Sans", 16, "bold")
             for spec in totals:
                 x, y, text = spec[:3]
                 style = spec[3] if len(spec) > 3 else None
                 if style:
                     font_size, box_h = style
-                    tid = c.create_text(
-                        x, y, text=text, anchor="center",
-                        font=("Segoe UI", font_size, "bold"),
-                        fill="#ffd75e")
-                    bbox = c.bbox(tid)
-                    if bbox:
-                        x0, _y0, x1, _y1 = bbox
-                        pill = c.create_rectangle(
-                            x0 - 8, y - box_h / 2, x1 + 8,
-                            y + box_h / 2,
-                            fill="#14100c", outline="#c8a24a",
-                            width=1)
-                        c.tag_lower(pill, tid)
-                    continue
-                tid = c.create_text(x, y, text=text, font=total_font,
-                                    anchor="s", fill="#ffd75e")
-                bbox = c.bbox(tid)
-                if bbox:
-                    x0, y0, x1, y1 = bbox
-                    pill = c.create_rectangle(
-                        x0 - 10, y0 - 4, x1 + 10, y1 + 4,
-                        fill="#14100c", outline="#c8a24a", width=2)
-                    c.tag_lower(pill, tid)
-            self.win.lift()
-            self.win.attributes("-topmost", True)
-            self.win.update_idletasks()
-            self._click_through()
-            print("[labels] label window shown "
-                  f"({self.win.winfo_width()}x"
-                  f"{self.win.winfo_height()} at "
-                  f"{self.win.winfo_x()},{self.win.winfo_y()}, "
-                  f"canvas {c.winfo_width()}x{c.winfo_height()}, "
-                  f"items={len(c.find_all())}, "
-                  f"viewable={self.win.winfo_viewable()})")
+                    self._pill(text, "#ffd75e",
+                               ("DejaVu Sans", font_size, "bold"),
+                               None, None, pad_x=8,
+                               fixed_height=round(box_h),
+                               center_x=x, center_y=y)
+                else:
+                    # Unstyled total: (x, y) is the text bottom
+                    # anchor, centred horizontally on x.
+                    win = self._pill(text, "#ffd75e", total_font,
+                                     None, None, border_width=2,
+                                     pad_x=10, center_x=x,
+                                     center_y=y)
+                    height = win.winfo_reqheight()
+                    win.geometry(f"+{win.winfo_x()}+"
+                                 f"{round(y + 4 - height)}")
+            print(f"[labels] {len(self._windows)} label windows shown")
         except Exception as e:  # noqa: BLE001 - panel still works
             print(f"[labels] FAILED to draw labels: {e!r}")
 
     def hide(self):
-        if self.win is not None:
-            self.canvas.delete("all")
-            self.win.withdraw()
+        for win in self._windows:
+            try:
+                win.destroy()
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+        self._windows = []
 
 
 class LootTracker:
@@ -1137,23 +991,21 @@ class Overlay:
         # unprompted — only loads them if a previous scan fetched them.
         threading.Thread(target=self._prewarm, daemon=True).start()
 
-        _set_dpi_awareness()
+        _log_display_session()
         self.root = tk.Tk()
         self.root.title("Exalt Eye")
         self.root.overrideredirect(True)          # borderless
-        self.root.attributes("-topmost", True)    # over Windowed Fullscreen
-        try:
-            self.root.attributes("-alpha", float(cfg.get("opacity", 0.92)))
-        except tk.TclError:
-            pass
+        _safe_attr(self.root, "-topmost", True)  # over borderless game
+        _safe_attr(self.root, "-alpha",
+                   float(cfg.get("opacity", 0.92)))
         self.root.configure(bg=self.BG)
         self.root.withdraw()  # start hidden; hotkeys show panels
 
         self.title_lbl = tk.Label(self.root, text="", bg=self.BG, fg=self.ACCENT,
-                                  font=("Segoe UI", 13, "bold"), anchor="w")
+                                  font=("DejaVu Sans", 13, "bold"), anchor="w")
         self.title_lbl.pack(fill="x", padx=12, pady=(10, 2))
         self.body = tk.Label(self.root, text="", bg=self.BG, fg=self.FG,
-                             font=("Consolas", 11), justify="left", anchor="nw")
+                             font=("DejaVu Sans Mono", 11), justify="left", anchor="nw")
         self.body.pack(fill="both", expand=True, padx=12, pady=4)
 
         self.action_row = tk.Frame(self.root, bg=self.BG)
@@ -1330,7 +1182,7 @@ class Overlay:
                 y = min(y, self.root.winfo_screenheight() - self.root.winfo_height() - 8)
                 self.root.geometry(f"+{max(x, 0)}+{max(y, 0)}")
             self.root.deiconify()
-            self.root.attributes("-topmost", True)
+            _safe_attr(self.root, "-topmost", True)
             self.root.update_idletasks()
             self._update_panel_bounds()
             if auto_hide:
@@ -1390,10 +1242,11 @@ class Overlay:
         self._busy = True
         try:
             # One user-triggered keystroke: the game's own copy-item shortcut.
-            keyboard.send("ctrl+c")
-            time.sleep(0.15)  # let the game fill the clipboard
-            text = self.root.clipboard_get()
-        except tk.TclError:
+            hotkey_backend.send("ctrl+c")
+            time.sleep(0.2)  # let the game/Wine fill the clipboard
+            text = read_clipboard(self.root)
+        except Exception as e:  # noqa: BLE001 - shown as no item
+            print(f"[price-check] Ctrl+C/clipboard failed: {e!r}")
             text = ""
         item = parse_item(text or "")
         if item is None:
@@ -1991,11 +1844,11 @@ class Overlay:
     def _register_hotkeys(self):
         """(Re)register all global hotkeys from self.hotkeys.
 
-        A combo the keyboard library rejects is reported and
+        A combo pynput rejects is reported and
         skipped — one bad bind never stops the rest."""
         for handle in self._hotkey_handles.values():
             try:
-                keyboard.remove_hotkey(handle)
+                hotkey_backend.remove_hotkey(handle)
             except Exception:  # noqa: BLE001 - already gone
                 pass
         self._hotkey_handles = {}
@@ -2008,7 +1861,7 @@ class Overlay:
             try:
                 # Guard: while the editor captures a combo, global
                 # hotkeys must not fire the old actions.
-                self._hotkey_handles[config_key] = keyboard.add_hotkey(
+                self._hotkey_handles[config_key] = hotkey_backend.add_hotkey(
                     combo, lambda fn=fn: self._capture_key is None
                     and self.root.after(0, fn))
             except Exception as e:  # noqa: BLE001 - report, keep going
@@ -2037,7 +1890,7 @@ class Overlay:
         Applies live and saves to config.json. Delete/Backspace
         while capturing unbinds; Esc cancels (except when rebinding
         Hide itself, where Esc assigns Esc). Duplicates are
-        rejected; known EE2/Windows clashes warn but still bind."""
+        rejected; known EE2/desktop clashes warn but still bind."""
         self._disarm_auto_hide()
         self.labels.hide()
         if self._settings_win is not None:
@@ -2052,11 +1905,11 @@ class Overlay:
         win = tk.Toplevel(self.root)
         self._settings_win = win
         win.title("Exalt Eye — Keybind settings")
-        win.attributes("-topmost", True)
+        _safe_attr(win, "-topmost", True)
         win.configure(bg=self.BG)
         win.resizable(False, False)
         tk.Label(win, text="Exalt Eye — Keybind settings", bg=self.BG,
-                 fg=self.ACCENT, font=("Segoe UI", 13, "bold"),
+                 fg=self.ACCENT, font=("DejaVu Sans", 13, "bold"),
                  anchor="w").pack(fill="x", padx=12, pady=(10, 2))
         tk.Label(win, text="Click an action, then press the new key "
                            "combination. Applies immediately and "
