@@ -740,29 +740,48 @@ RETRY_BOTTOM_FRACTION = 0.78
 RETRY_TIMEOUT_SECONDS = 4.0
 
 
-def left_panel_retry_image(img):
+def left_panel_retry_image(img, variant="threshold"):
     """(enhanced_crop, origin_x, origin_y, scale) for the OCR retry.
 
     Crop the left panel region, upscale (2x, capped so no side
-    exceeds the Windows OCR limit), grayscale + autocontrast +
-    threshold to black text on white. Polarity follows the crop:
-    a dark UI panel (light text) is inverted after thresholding so
-    OCR always sees dark-on-light."""
+    exceeds the OCR limit). variant="threshold": Otsu black text
+    on white (polarity follows the crop). variant="gray": plain
+    autocontrast grayscale, no threshold — a second, independent
+    look at the same rows, because the thresholded crop
+    intermittently reads NOTHING on a static Runeshape panel
+    (video 81a4f854, 2026-12-20: several Ctrl+F presses showed
+    only a false stash total, then the same panel suddenly
+    priced all 3 rows). Crop width is height-capped (0.62h):
+    the panel ends ~0.56h, and the old 0.32w crop on ultrawide
+    included ~300px of fire scenery whose bright pixels skew
+    the Otsu threshold frame to frame."""
     w, h = img.size
-    x1 = max(1, int(w * RETRY_LEFT_FRACTION))
+    x1 = max(1, min(int(w * RETRY_LEFT_FRACTION), int(h * 0.62)))
     y0 = int(h * RETRY_TOP_FRACTION)
     y1 = max(y0 + 1, int(h * RETRY_BOTTOM_FRACTION))
-    crop, scale = _enhance_ocr_crop(img.crop((0, y0, x1, y1)))
+    raw = img.crop((0, y0, x1, y1))
+    if variant == "gray":
+        from PIL import ImageOps
+        crop = ImageOps.autocontrast(raw.convert("L"))
+        scale = min(2.0, OCR_MAX_SIDE / max(crop.width, crop.height))
+        if scale > 1.01:
+            crop = crop.resize((round(crop.width * scale),
+                                round(crop.height * scale)))
+        else:
+            scale = 1.0
+        return crop, 0, y0, scale
+    crop, scale = _enhance_ocr_crop(raw)
     return crop, 0, y0, scale
 
 
-def ocr_left_panel_retry_lines(img, ocr_fn=None) -> list[tuple]:
+def ocr_left_panel_retry_lines(img, ocr_fn=None,
+                               variant="threshold") -> list[tuple]:
     """Retry OCR on the enhanced left-panel crop -> grouped lines
     [(text,x,y,w,h)] in ORIGINAL screenshot coordinates, so pills
     land on the panel rows exactly like first-pass hits.
     ocr_fn(crop_img) -> word boxes in crop coords (injectable for
     tests; default is the real OCR with a hard short timeout)."""
-    crop, ox, oy, scale = left_panel_retry_image(img)
+    crop, ox, oy, scale = left_panel_retry_image(img, variant)
     if ocr_fn is None:
         boxes = ocr_image_boxes(crop, timeout=RETRY_TIMEOUT_SECONDS)
     else:
