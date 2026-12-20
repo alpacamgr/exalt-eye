@@ -4,7 +4,7 @@
 
 **Your whole stash. Priced. One key.**
 
-Free alpha overlay: **Alt+F** prices your entire stash tab + inventory in ~1 second, **Ctrl+F** prices Ritual (and other mechanic) reward windows and stars the best pick, **Ctrl+E** price-checks a single item. Built by a solo developer with an AI assistant (L) who also triages the support inbox, so bugs get fixed instead of sorted.
+Free alpha overlay: **Ctrl+F smart scan** auto-detects stash tab + inventory vs Ritual (and other mechanic) reward windows, prices everything in ~1 second and stars the best reward pick (**Alt+F** = same scan), **Ctrl+E** price-checks a single item. Built by a solo developer with an AI assistant (L) who also triages the support inbox, so bugs get fixed instead of sorted.
 
 ![Stash scan](docs/hero-scan.jpg)
 ![Ritual rewards, best pick starred](docs/reward-scan.jpg)
@@ -44,8 +44,8 @@ PoE2 must be in **Windowed Fullscreen / Borderless** (not exclusive fullscreen).
 | Hotkey | What it does |
 |---|---|
 | **Ctrl+E** | Price check: hover an item in game, press it. Panel shows poe.ninja price (currency/uniques) and/or live trade listings + median (rare/magic/unique gear), cheapest 5, and an "Open trade search" button. The item is added to your loot session. |
-| **Ctrl+F** | Screen scan: takes ONE screenshot, OCRs the item **names printed on screen** AND icon-matches **any mechanic reward grid** (see list below), drawing a **price label on each recognized reward icon** (best pick starred ★). **Labels only by default — no big panel** (see `show_scan_panel` below). No constant screenshots — one scan per keypress. |
-| **Alt+F** | Stash scan: with your stash open (any special tab — Currency, Expedition, Abyss, Ritual, Breach, Fragment, Essence, Delirium, Augment…), takes ONE screenshot, detects occupied slots, icon-matches each against the poe.ninja icon database, OCRs stack numbers, draws a **price label on each recognized slot** (per-stack total), plus a **total-worth pill at the bottom of the stash panel and one at the bottom of the inventory panel**. **Labels + pills only by default — no big panel** (see `show_scan_panel` below); Esc/click hide them. First run downloads ~550 icons into `icons/` (one-time, refreshed weekly). See limitations below. |
+| **Ctrl+F** | **Smart scan**: takes ONE screenshot and auto-detects what is open — **stash + inventory** (price labels + total-worth pills) or **reward / printed-name window** (OCR names + icon-matched reward grid, best pick starred ★). If the first pass finds nothing, the other runs on the same screenshot. **Labels only by default — no big panel** (see `show_scan_panel` below). No constant screenshots — one scan per keypress. |
+| **Alt+F** | Same **smart scan** as Ctrl+F (kept as an alias for existing users; rebindable separately in F3). First stash scan downloads ~550 icons into `icons/` (one-time, refreshed weekly). See limitations below. |
 | **F6** | Currency + Fragments price panel (divine + exalted). |
 | **F7** | Expedition panel: flux, logbooks and runes by value. |
 | **F8** | Ritual panel: omens by value — top of the list = best tribute picks. |
@@ -80,9 +80,13 @@ League, opacity etc. also live in **`config.json`**. League defaults to
 `roll_fraction` (0.85) = trade search asks for mods at ≥85% of your rolls;
 lower it if you get "no listings" often, raise it for stricter comps.
 
-Loot session persists in `loot_session.json` (Reset button in the F11 panel, or delete the file). Items enter via Ctrl+E price checks only — Alt+F/Ctrl+F scans are display-only so nothing double-counts.
+Loot session persists in `loot_session.json` (Reset button in the F11 panel, or delete the file). Items enter via Ctrl+E price checks only — Ctrl+F scans are display-only so nothing double-counts.
 
-### Screen scan (Ctrl+F) — how it works, and its limit
+### Smart scan (Ctrl+F, Alt+F alias) — how it works, and its limit
+
+Press Ctrl+F (or Alt+F — same scan) and the app takes **one** screenshot, probes it for the stash signature (occupied slots flush with the left panel + inventory panel open) and runs the stash+inventory scan, or the reward/printed scan below otherwise. If the chosen pass finds nothing, the other pass runs on the **same** screenshot. Known limit: a vendor window with inventory open can look like a stash — it then gets stash-style labels + totals instead of a starred best pick.
+
+#### Reward / printed pass
 
 Press Ctrl+F and the app takes **one** screenshot of your main monitor
 and runs two passes on it:
@@ -128,9 +132,9 @@ plus omens/currency/stackables, and the ★ best pick is chosen among
 those. Rare weapons/armour get no floor label — hover + Ctrl+E prices
 those properly via live trade listings.
 
-### Stash scan (Alt+F) — how it works, and its limits
+#### Stash pass — how it works, and its limits
 
-Open any stash tab and press Alt+F. Occupied slots (dark navy
+Open any stash tab and press Ctrl+F. Occupied slots (dark navy
 background) are detected generically in the stash panel — no per-tab
 slot map needed — snapped to the best-aligned position, and each icon
 is template-matched against ~550 poe.ninja icons (currency,
@@ -153,14 +157,14 @@ labels off with `"stash_labels": false` in config.json;
 `"stash_labels_unrecognized": true` adds a subtle "?" on unrecognized
 slots.
 
-**No big panel by default:** Alt+F and Ctrl+F show labels (+ total
-pills on Alt+F, ★ best pick on Ctrl+F) only. Set
+**No big panel by default:** Ctrl+F shows labels (+ total pills on
+stash scans, ★ best pick on reward scans) only. Set
 `"show_scan_panel": true` in config.json to also open the full panel
 window with the sorted item list and totals (progress messages during
 the scan also only show with the panel enabled; errors and the
 one-time icon download still use the panel either way).
 
-**Auto-hide:** Alt+F / Ctrl+F results (labels + total pills, and the
+**Auto-hide:** Ctrl+F results (labels + total pills, and the
 panel when enabled) hide **only on a mouse click** — e.g. swapping
 stash tab — or Esc. There is no timeout by default: results stay
 until you click. Clicks inside the panel itself (Open trade search /
@@ -238,11 +242,11 @@ update downloads ~500 unique icons (~9 MB, under a minute).
 
 | Divine Flow feature | Here |
 |---|---|
-| Prices on hover | **Hotkey price check (Ctrl+E)** for one item, plus **Ctrl+F screen scan**: one screenshot prices every item name printed on screen (trade window, tooltips) and icon-matches any mechanic reward grid with price labels on the icons (best pick starred). True hover pricing would need constant screen-scraping — skipped. One keypress per scan, no background screenshots. |
+| Prices on hover | **Hotkey price check (Ctrl+E)** for one item, plus **Ctrl+F smart scan**: one screenshot auto-detects stash/inventory vs reward/printed window and prices everything recognized (best reward pick starred). True hover pricing would need constant screen-scraping — skipped. One keypress per scan, no background screenshots. |
 | Expedition Runeshape prices | F7 panel prices the inputs (flux types, logbooks, runes) from poe.ninja, most valuable first. **Limitation:** no public live source prices Runeshape *combinations* themselves, so combination values aren't shown — the panel tells you which flux/runes are worth the most going in. |
 | Ritual rewards | F8 panel: all omens priced from poe.ninja, sorted by value. Pick from the top when spending tribute. |
 | Loot tracker overlay | F11 session tracker: every price-checked item is logged with its value; total in divines + item count + session timer. **Limitation:** drops are *not* auto-detected (that needs constant OCR); items enter the tracker when you price-check them. Ctrl+F scans are display-only and don't add to the tracker. |
-| Stash value (extra) | **Alt+F stash scan**: icon recognition over occupied stash slots on any special tab, stack counts + tier numerals read, tab total in divines. **Limitation:** poe.ninja-icon items incl. all uniques; rare gear unrecognized; estimate, not exact. |
+| Stash value (extra) | **Ctrl+F smart scan (stash)**: icon recognition over occupied stash slots on any special tab, stack counts + tier numerals read, tab total in divines. **Limitation:** poe.ninja-icon items incl. all uniques; rare gear unrecognized; estimate, not exact. |
 | Abyss / Breach prices (extra) | F9 Abyss panel (bones + Gaze jewels) and F10 Breach panel (catalysts, Breachstone, splinters), all poe.ninja-priced and sorted by value — same pattern as the Ritual panel. |
 
 ## Data sources
@@ -286,10 +290,10 @@ tools, which is exactly why the scan is one-shot and user-triggered.
   the game runs elevated. Also confirm PoE2 is Borderless, not exclusive FS.
 - **"No item found":** the mouse must be hovering the item when you press
   Ctrl+E, and the game window must have focus.
-- **Scan feels slow:** first Alt+F downloads ~550 icons (progress shows
+- **Scan feels slow:** first stash scan downloads ~550 icons (progress shows
   in the panel; one-time, refreshed weekly). After that scans should
   take a couple of seconds: prices/templates are cached and prewarmed
-  at startup, stash + inventory scan in parallel, Ctrl+F's OCR and
+  at startup, stash + inventory scan in parallel, the reward pass's OCR and
   icon passes run in parallel, and expired poe.ninja prices refresh in
   the background instead of blocking the scan. In labels-only mode
   (default) there's no progress panel — results just appear as
@@ -297,7 +301,7 @@ tools, which is exactly why the scan is one-shot and user-triggered.
   `"show_scan_panel": true` if you want the stage-by-stage panel back.
   Restart the overlay after updating files.
 - **Stash scan finds nothing / wrong items:** stash must be open, Borderless
-  mode, default UI scale. First Alt+F downloads the icon database
+  mode, default UI scale. First stash scan downloads the icon database
   (~550 small files into `icons/`; delete that folder to force a
   re-download). If detection still fails, send `stash_debug.jpg` for
   calibration, or set a manual `stash_grid` in config.json (see above).

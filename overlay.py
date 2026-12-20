@@ -6,11 +6,13 @@ How it works:
 - Price check: you press ONE hotkey while hovering an item. The app sends
   Ctrl+C (the game's own copy-item shortcut), reads the clipboard text,
   and prices it via poe.ninja + the official trade API.
-- Screen scan (Ctrl+F): ONE screenshot, two passes on it — OCR of
-  visible item NAMES (trade window, tooltips, listings) plus icon
-  matching of the reward-window grid (mechanic reward windows show bare icons, names only on hover), with a price label
-  drawn on each recognized reward icon, best pick starred.
-  Alt+F/Ctrl+F are labels-only by default (total pills on Alt+F);
+- Smart scan (Ctrl+F, Alt+F = same scan, kept as an alias): ONE
+  screenshot. Cheap probes on it (stash-region slots + inventory
+  panel) decide stash+inventory vs reward/printed window; the
+  other pass runs as fallback on the SAME screenshot if the first
+  finds nothing. Reward/printed = OCR of visible item NAMES plus
+  icon matching of the reward grid, best pick starred. Labels-only
+  by default (total pills on stash scans);
   "show_scan_panel": true in config.json restores the full panel.
   No constant screenshots, no memory reading.
 
@@ -37,7 +39,8 @@ from screen_scan import ScanUnavailable, build_name_index, capture_screen, \
     match_lines, merge_ocr_matches, ocr_image_line_boxes, \
     ocr_left_panel_retry_lines
 from stash_scan import (DEBUG_PATH, StashScanUnavailable,
-                        _load_manifest, _manifest_fresh, detect_slots,
+                        _load_manifest, _manifest_fresh, detect_inventory_slots,
+                        detect_slots,
                         ensure_icons, grid_from_config,
                         load_templates_with_meta, prewarm_uniques,
                         scan_inventory, scan_reward_window, scan_slots,
@@ -115,8 +118,8 @@ def load_config() -> dict:
 # (config key, label shown in the editor). Order = editor order.
 HOTKEY_ACTIONS = (
     ("hotkey_price_check", "Price check (hover item)"),
-    ("hotkey_scan", "Screen / reward scan"),
-    ("hotkey_stash_scan", "Stash + inventory scan"),
+    ("hotkey_scan", "Smart scan (stash / reward / printed)"),
+    ("hotkey_stash_scan", "Smart scan (alias)"),
     ("hotkey_exchange", "Currency exchange helper"),
     ("hotkey_currency", "Currency panel"),
     ("hotkey_expedition", "Expedition panel"),
@@ -722,6 +725,35 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
             continue
         slots.append(s)
     return slots
+
+
+
+def classify_smart_scan(stash_slots, inventory_present, img_width):
+    """'stash' or 'reward' from cheap probes on the one screenshot.
+
+    Stash signature: many occupied slots in the left stash region
+    starting near the left edge (stash panel is flush left; reward
+    windows sit inset/centred) AND the fixed inventory panel open
+    on the right — opening the stash always opens inventory too.
+    A dense left-edge grid alone (>=12 slots, >=3 rows) also counts
+    (inventory probe can miss at odd UI scales). Everything else —
+    reward grids, printed-name panels, trade window, ground labels
+    — goes to the reward/printed pass. Pure — unit tested.
+    Misclassification is not fatal: smart scan falls back to the
+    other pass on the same screenshot when the first finds nothing.
+    Known limit: a vendor window with inventory open can look like
+    a stash (left grid + inventory) — it then gets stash-style
+    labels + totals instead of a starred best pick."""
+    slots = list(stash_slots or [])
+    if not slots or not img_width:
+        return "reward"
+    x_min = min(r[0] for r in slots) / img_width
+    rows = len({round(r[1] / max(1, r[3])) for r in slots})
+    if len(slots) >= 6 and inventory_present and x_min <= 0.07:
+        return "stash"
+    if len(slots) >= 12 and rows >= 3 and x_min <= 0.05:
+        return "stash"
+    return "reward"
 
 
 def _set_dpi_awareness():
@@ -1463,45 +1495,96 @@ class Overlay:
         self.show(item.display_name, "\n".join(lines))
         self._busy = False
 
-    # ---------------------------------------------------------- screen scan
-    def scan_screen(self):
-        """Ctrl+F: one screenshot, price names AND reward icons.
+    # ---------------------------------------------------------- smart scan
+    def smart_scan(self):
+        """Ctrl+F (Alt+F alias): one screenshot, auto-detect window.
 
-        Two passes on the same screenshot: OCR of printed item names
-        (trade window, tooltips, listings) + icon matching of the
-        reward grid (mechanic reward windows are bare icons —
-        names only on hover, which OCR can't see). Recognized
-        reward icons get price labels, best pick starred; panel lists
-        everything merged, most valuable first.
+        Probes the screenshot (stash-region slots + inventory
+        panel, see classify_smart_scan), then runs the stash+
+        inventory scan or the reward/printed scan. If the chosen
+        pass finds nothing, the other runs on the SAME screenshot
+        — still one capture per keypress (GGG overlay rules).
         """
-        if self._scanning:
+        if self._scanning or self._stash_scanning:
             return
         self._scanning = True
+        self._stash_scanning = True
         self.hide()  # don't OCR our own panel
         # Small delay so the panel is gone before the screenshot; the
         # "Scanning…" panel only appears AFTER the capture (see worker).
         threading.Timer(0.15, lambda: threading.Thread(
-            target=self._scan_worker, daemon=True).start()).start()
+            target=self._smart_worker, daemon=True).start()).start()
 
-    def _scan_worker(self):
+    # Back-compat names (old hotkey actions / tests).
+    def scan_screen(self):
+        return self.smart_scan()
+
+    def stash_scan(self):
+        return self.smart_scan()
+
+    def _smart_worker(self):
+        try:
+            try:
+                img = capture_screen()
+            except ScanUnavailable as e:
+                self.show("Smart scan unavailable", str(e),
+                          auto_hide=True)
+                return
+            try:
+                stash_slots = detect_slots(img)
+            except Exception as e:  # noqa: BLE001 - probe is best-effort
+                print(f"[smart] stash probe failed: {e!r}")
+                stash_slots = []
+            try:
+                inventory = bool(detect_inventory_slots(img))
+            except Exception as e:  # noqa: BLE001
+                print(f"[smart] inventory probe failed: {e!r}")
+                inventory = False
+            mode = classify_smart_scan(stash_slots, inventory,
+                                       img.width)
+            print(f"[smart] mode={mode} stash_slots={len(stash_slots)} "
+                  f"inventory={inventory}")
+            if mode == "stash":
+                if not self._stash_worker(img, stash_slots,
+                                          report_empty=False):
+                    print("[smart] stash pass empty, reward fallback")
+                    self._scan_worker(img)
+            else:
+                if not self._scan_worker(img, report_empty=False) \
+                        and len(stash_slots) >= 3:
+                    print("[smart] reward pass empty, stash fallback")
+                    self._stash_worker(img, stash_slots)
+        except Exception as e:  # noqa: BLE001 - panel must never hang
+            self.show("Smart scan error",
+                      f"Something went wrong: {e}\n"
+                      "Try again; if it repeats, restart the overlay.",
+                      auto_hide=True)
+        finally:
+            self._scanning = False
+            self._stash_scanning = False
+
+    def _scan_worker(self, img=None, report_empty=True):
+        """Reward/printed pass. Returns True if anything priced."""
         # Whole body guarded: any failure shows in the panel instead of
         # leaving it stuck on "Scanning…" (thread death = silent hang).
         _t_start = time.monotonic()
         _t = {}
         try:
-            try:
-                img = capture_screen()
-                _t["capture"] = time.monotonic() - _t_start
-            except ScanUnavailable as e:
-                self.show("Screen scan unavailable", str(e), auto_hide=True)
-                return
+            if img is None:
+                try:
+                    img = capture_screen()
+                except ScanUnavailable as e:
+                    self.show("Screen scan unavailable", str(e),
+                              auto_hide=True)
+                    return False
+            _t["capture"] = time.monotonic() - _t_start
             self._progress("Screen scan", "Scanning… (fetching prices)")
             try:
                 ninja = self.ninja.prices()
                 _t["prices"] = time.monotonic() - _t_start - _t["capture"]
             except TradeUnavailable as e:
                 self.show("Screen scan", f"poe.ninja unavailable: {e}", auto_hide=True)
-                return
+                return False
             # Pass 1 (OCR printed names) and pass 2 (reward-grid icon
             # matching) run in parallel on the same screenshot. A
             # failure in either doesn't kill the other.
@@ -1603,21 +1686,21 @@ class Overlay:
                 ocr_matches,
                 icon_result["matches"] if icon_result else [])
             if not matches:
+                if not report_empty:
+                    return False  # smart-scan fallback will run
                 if ocr_error and icon_error:
                     self.show("Screen scan unavailable",
                               f"{ocr_error}\n\n{icon_error}", auto_hide=True)
-                    return
+                    return False
                 body = ("Nothing priced found on screen.\n\n"
-                        "Ctrl+F prices printed item names (trade "
-                        "window, tooltips) and reward-window icons "
-                        "(any mechanic reward window). Gear "
-                        "rewards aren't icon-priced — hover + Ctrl+E "
-                        "for those.")
+                        "Ctrl+F auto-detects stash / reward / printed "
+                        "windows. Gear rewards aren't icon-priced — "
+                        "hover + Ctrl+E for those.")
                 pill = [(img.width // 2, img.height - 40,
                          "Nothing priced found")]
                 self._show_scan_results([], [], pill,
                                         "Screen scan", body)
-                return
+                return False
             lines = []
             best = matches[0]
             if best["unit_value"] is not None and best["total"] > 0:
@@ -1673,40 +1756,28 @@ class Overlay:
                 totals = [(img.width // 2, img.height - 40, text)]
             self._show_scan_results(specs, unrec, totals,
                                     "Screen scan", "\n".join(lines))
+            return True
         except Exception as e:  # noqa: BLE001 - panel must never hang
             self.show("Screen scan error",
                       f"Something went wrong: {e}\n"
                       "Try again; if it repeats, restart the overlay.",
                       auto_hide=True)
-        finally:
-            self._scanning = False
+            return False
 
-    # ---------------------------------------------------------- stash scan
-    def stash_scan(self):
-        """Alt+F: one screenshot, icon-match occupied stash slots.
-
-        Works on any special tab (Currency, Expedition, Abyss, ...):
-        occupied slots are detected generically in the stash panel and
-        each icon is matched against the poe.ninja icon database.
-        Manual "stash_grid" in config.json overrides detection with a
-        uniform grid (regular tabs). See stash_scan.py limitations.
-        """
-        if self._stash_scanning:
-            return
-        self._stash_scanning = True
-        self.hide()
-        threading.Timer(0.15, lambda: threading.Thread(
-            target=self._stash_worker, daemon=True).start()).start()
-
-    def _stash_worker(self):
+    # ---------------------------------------------------------- stash pass
+    def _stash_worker(self, img=None, stash_slots=None,
+                      report_empty=True):
+        """Stash+inventory pass. Returns True if anything priced."""
         # Whole body guarded: any failure shows in the panel instead of
         # leaving it stuck on "Scanning stash icons…" forever.
         try:
-            try:
-                img = capture_screen()
-            except ScanUnavailable as e:
-                self.show("Stash scan unavailable", str(e), auto_hide=True)
-                return
+            if img is None:
+                try:
+                    img = capture_screen()
+                except ScanUnavailable as e:
+                    self.show("Stash scan unavailable", str(e),
+                              auto_hide=True)
+                    return False
             # Debug screenshot for calibration help: cropped JPEG in a
             # background thread. (Full-res PNG save took ~1.8s and ran
             # before the panel even updated.)
@@ -1723,7 +1794,7 @@ class Overlay:
                 self._ensure_templates("Stash scan")
             except (TradeUnavailable, StashScanUnavailable) as e:
                 self.show("Stash scan unavailable", str(e), auto_hide=True)
-                return
+                return False
             names, matrix, coarse, metas = self._templates
             grid = grid_from_config(self.cfg)
 
@@ -1737,7 +1808,8 @@ class Overlay:
                                        progress=stage,
                                        template_meta=metas),
                             "manual grid")
-                slots = detect_slots(img)
+                slots = stash_slots if stash_slots is not None \
+                    else detect_slots(img)
                 result = scan_slots(img, slots, names, matrix,
                                     ninja.lookup, coarse=coarse,
                                     progress=stage,
@@ -1764,16 +1836,18 @@ class Overlay:
                     result, mode = stash_future.result()
                     inv_result = inv_future.result()
                 if result is None and inv_result is None:
+                    if not report_empty:
+                        return False  # smart-scan fallback will run
                     self.show("Stash scan",
                               "No occupied stash slots detected.\n\n"
-                              "Open your stash (any tab) and press the "
-                              "hotkey again. If it still finds nothing, "
+                              "Open your stash (any tab) and press "
+                              "Ctrl+F again. If it still finds nothing, "
                               "send stash_debug.jpg (saved next to the "
                               "app) for calibration.", auto_hide=True)
-                    return
+                    return False
             except StashScanUnavailable as e:
                 self.show("Stash scan unavailable", str(e), auto_hide=True)
-                return
+                return False
 
             def section(title, res, top_n):
                 out = [f"— {title} —"]
@@ -1833,13 +1907,14 @@ class Overlay:
                 img.size, ninja.rates)
             self._show_scan_results(specs, unrec, totals,
                                     "Stash scan", "\n".join(lines))
+            return bool((result and result["matches"])
+                        or (inv_result and inv_result["matches"]))
         except Exception as e:  # noqa: BLE001 - panel must never hang
             self.show("Stash scan error",
                       f"Something went wrong: {e}\n"
                       "Try again; if it repeats, restart the overlay.",
                       auto_hide=True)
-        finally:
-            self._stash_scanning = False
+            return False
 
     # --------------------------------------------------------------- panels
     def _category_panel(self, title: str, categories: list[str], top_n: int = 18):
@@ -1973,8 +2048,8 @@ class Overlay:
     def _action_handlers(self):
         return {
             "hotkey_price_check": self.price_check,
-            "hotkey_scan": self.scan_screen,
-            "hotkey_stash_scan": self.stash_scan,
+            "hotkey_scan": self.smart_scan,
+            "hotkey_stash_scan": self.smart_scan,  # alias, same scan
             "hotkey_exchange": self.exchange_panel,
             "hotkey_currency": self.currency_panel,
             "hotkey_expedition": self.expedition_panel,
