@@ -39,7 +39,8 @@ from screen_scan import ScanUnavailable, build_name_index, capture_screen, \
     match_lines, merge_ocr_matches, merge_printed_unique_matches, \
     ocr_image_line_boxes, ocr_left_panel_retry_lines, \
     unique_collection_matches
-from stash_scan import (DEBUG_PATH, StashScanUnavailable,
+from stash_scan import (DEBUG_PATH, INVENTORY_GEOMETRY, INVENTORY_REGION,
+                        StashScanUnavailable,
                         _load_manifest, _manifest_fresh, detect_inventory_slots,
                         detect_slots,
                         ensure_icons, grid_from_config,
@@ -736,7 +737,8 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
 
 
 
-def classify_smart_scan(stash_slots, inventory_present, img_width):
+def classify_smart_scan(stash_slots, inventory_present, img_width,
+                        inventory_slots=0):
     """'stash' or 'reward' from cheap probes on the one screenshot.
 
     Stash signature: many occupied slots in the left stash region
@@ -752,15 +754,26 @@ def classify_smart_scan(stash_slots, inventory_present, img_width):
     Known limit: a vendor window with inventory open can look like
     a stash (left grid + inventory) — it then gets stash-style
     labels + totals instead of a starred best pick."""
-    slots = list(stash_slots or [])
-    if not slots or not img_width:
+    if stash_slots is None or not img_width:
         return "reward"
-    x_min = min(r[0] for r in slots) / img_width
-    rows = len({round(r[1] / max(1, r[3])) for r in slots})
-    if len(slots) >= 6 and inventory_present and x_min <= 0.07:
-        return "stash"
-    if len(slots) >= 12 and rows >= 3 and x_min <= 0.05:
-        return "stash"
+    slots = list(stash_slots)
+    if slots:
+        x_min = min(r[0] for r in slots) / img_width
+        rows = len({round(r[1] / max(1, r[3])) for r in slots})
+        if len(slots) >= 6 and inventory_present and x_min <= 0.07:
+            return "stash"
+        if len(slots) >= 12 and rows >= 3 and x_min <= 0.05:
+            return "stash"
+    # Inventory only (Pierre 2026-12-20: Ctrl+F with just the
+    # inventory open burned 3-4s in reward geometries, no labels;
+    # stash probe saw 1-2 false slots, fixed-anchor inventory
+    # probe missed). Generic inventory-region slots >=3 with an
+    # (almost) empty stash probe = inventory panel alone: price
+    # the inventory directly. A reward/vendor/trade window puts
+    # >=3 slots in the stash probe, so it never lands here.
+    if len(slots) <= 2 and (inventory_slots >= 3
+                            or inventory_present):
+        return "inventory"
     return "reward"
 
 
@@ -1548,11 +1561,29 @@ class Overlay:
             except Exception as e:  # noqa: BLE001
                 print(f"[smart] inventory probe failed: {e!r}")
                 inventory = False
+            try:
+                # Generic inventory-region probe: the fixed-anchor
+                # probe misses when the grid holds few navy cells
+                # (inventory=False in Pierre's inventory-only log),
+                # while generic detection found his slots and 0 on
+                # inventory-closed screenshots.
+                inv_slots = detect_slots(img, INVENTORY_REGION,
+                                         INVENTORY_GEOMETRY)
+            except Exception as e:  # noqa: BLE001
+                print(f"[smart] inventory slots probe failed: {e!r}")
+                inv_slots = []
             mode = classify_smart_scan(stash_slots, inventory,
-                                       img.width)
+                                       img.width,
+                                       inventory_slots=len(inv_slots))
             print(f"[smart] mode={mode} stash_slots={len(stash_slots)} "
-                  f"inventory={inventory}")
-            if mode == "stash":
+                  f"inventory={inventory} inv_slots={len(inv_slots)}")
+            if mode == "inventory":
+                if not self._stash_worker(img, stash_slots,
+                                          report_empty=False,
+                                          inventory_only=True):
+                    print("[smart] inventory pass empty, reward fallback")
+                    self._scan_worker(img)
+            elif mode == "stash":
                 if not self._stash_worker(img, stash_slots,
                                           report_empty=False):
                     print("[smart] stash pass empty, reward fallback")
@@ -1774,8 +1805,12 @@ class Overlay:
 
     # ---------------------------------------------------------- stash pass
     def _stash_worker(self, img=None, stash_slots=None,
-                      report_empty=True):
-        """Stash+inventory pass. Returns True if anything priced."""
+                      report_empty=True, inventory_only=False):
+        """Stash+inventory pass. Returns True if anything priced.
+
+        inventory_only: Ctrl+F with only the inventory open — skip
+        the stash icon pass and Unique-tab OCR entirely, price just
+        the inventory grid (fast path, no reward geometries)."""
         # Whole body guarded: any failure shows in the panel instead of
         # leaving it stuck on "Scanning stash icons…" forever.
         try:
@@ -1824,12 +1859,15 @@ class Overlay:
                     print(f"[unique-tab] printed-name OCR failed: {e!r}")
             printed_thread = threading.Thread(target=run_printed,
                                               daemon=True)
-            printed_thread.start()
+            if not inventory_only:
+                printed_thread.start()
 
             def stage(text):
                 self._progress("Stash scan", text)
 
             def scan_stash_part():
+                if inventory_only:
+                    return None, "inventory only"
                 if grid is not None:
                     return (scan_stash(img, grid, names, matrix,
                                        ninja.lookup, coarse=coarse,
@@ -1869,11 +1907,12 @@ class Overlay:
                 # rich normal tab must not pay OCR latency.
                 rich = bool(result and len(result.get("matches", [])) >= 3
                             and result.get("total_value", 0) > 0.05)
-                printed_thread.join(timeout=0 if rich else 2.5)
-                if printed_thread.is_alive():
+                if not inventory_only:
+                    printed_thread.join(timeout=0 if rich else 2.5)
+                if not inventory_only and printed_thread.is_alive():
                     print("[unique-tab] printed-name OCR slow, "
                           "skipping this scan")
-                else:
+                elif not inventory_only:
                     result = merge_printed_unique_matches(
                         result, printed_state["matches"])
                 if result is None and inv_result is None:
@@ -1915,9 +1954,12 @@ class Overlay:
                            f"(gear/rare icons aren't priced)")
                 return out
 
-            lines = section("Stash tab", result, 20)
-            lines.append("")
-            lines += section("Inventory", inv_result, 12)
+            if inventory_only:
+                lines = section("Inventory", inv_result, 20)
+            else:
+                lines = section("Stash tab", result, 20)
+                lines.append("")
+                lines += section("Inventory", inv_result, 12)
             combined = ((result["total_value"] if result else 0)
                         + (inv_result["total_value"] if inv_result else 0))
             lines.append("")
@@ -1943,11 +1985,20 @@ class Overlay:
             else:
                 print("[labels] stash_labels disabled in config")
             totals = total_pill_specs(
-                [("Stash", result, (0.13, 0.78)),
-                 ("Inventory", inv_result, (0.82, 0.86), "gold")],
+                ([("Inventory", inv_result, (0.82, 0.86), "gold")]
+                 if inventory_only else
+                 [("Stash", result, (0.13, 0.78)),
+                  ("Inventory", inv_result, (0.82, 0.86), "gold")]),
                 img.size, ninja.rates)
-            self._show_scan_results(specs, unrec, totals,
-                                    "Stash scan", "\n".join(lines))
+            self._show_scan_results(
+                specs, unrec, totals,
+                "Inventory scan" if inventory_only else "Stash scan",
+                "\n".join(lines))
+            if inventory_only:
+                # Occupied-but-unpriced (rare gear) still counts as
+                # handled: no slow reward fallback for it.
+                return bool(inv_result and (inv_result["matches"]
+                                            or inv_result["occupied_cells"]))
             return bool((result and result["matches"])
                         or (inv_result and inv_result["matches"]))
         except Exception as e:  # noqa: BLE001 - panel must never hang
