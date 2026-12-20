@@ -595,6 +595,33 @@ def merge_scan_matches(ocr_matches, icon_matches):
     return sorted(merged.values(), key=lambda m: -m["total"])
 
 
+def ctrlf_label_slots(matches, icon_slots, img_width):
+    """Slots to label for Ctrl+F: OCR printed-name pills + icon labels.
+
+    Printed rows (Runeshape Combinations) are authoritative for their
+    name — an icon false-match of the same name elsewhere must not
+    steal/move its pill. Anything starting in the right inventory
+    region (>72% width, same bound as REWARD_REGION) is ignored:
+    inventory is Alt+F territory, Ctrl+F stars the reward panel.
+    OCR pill anchor sits right of the printed line. Pure — tested."""
+    limit = img_width * 0.72
+    slots, ocr_names = [], set()
+    for m in matches or []:
+        if m.get("source") == "name" and m.get("rect"):
+            x, y, w, h = m["rect"]
+            if x >= limit:
+                continue
+            ocr_names.add(m["name"])
+            slots.append({**m, "rect": (min(x + w + 96, limit), y, 0, h)})
+    for s in icon_slots or []:
+        if s.get("name") in ocr_names:
+            continue
+        if s.get("rect") and s["rect"][0] >= limit:
+            continue
+        slots.append(s)
+    return slots
+
+
 def _set_dpi_awareness():
     """Per-monitor DPI awareness BEFORE any Tk window exists.
 
@@ -1484,27 +1511,19 @@ class Overlay:
             # Labels-only by default; full sorted panel only with
             # "show_scan_panel": true in config.json.
             specs, unrec, totals = [], [], []
-            if icon_result and self.cfg.get("stash_labels", True):
-                specs = label_specs(icon_result["slots"], ninja.rates,
-                                    highlight_best=True)
-                unrec = (icon_result["unrecognized_rects"]
-                         if self.cfg.get("stash_labels_unrecognized")
-                         else [])
-                print(f"[labels] {len(specs)} reward label specs from "
-                      f"{len(icon_result['slots'])} slots")
-            if not specs and self.cfg.get("stash_labels", True):
-                # Printed-name hits (Runeshape Combinations, trade,
-                # tooltips): price pill right of each matched line,
-                # best starred. Anchor is bottom-right, so offset
-                # past the text or the pill covers the name.
-                ocr_slots = []
-                for m in matches:
-                    if m.get("source") == "name" and m.get("rect"):
-                        x, y, w, h = m["rect"]
-                        ocr_slots.append({**m, "rect": (
-                            min(x + w + 96, img.width - 4), y, 0, h)})
-                specs = label_specs(ocr_slots, ninja.rates,
-                                    highlight_best=True)
+            if self.cfg.get("stash_labels", True):
+                # Icon labels AND printed-name pills together (icon
+                # specs used to suppress OCR pills entirely — a false
+                # icon match hid the Runeshape rows, 2026-12-20).
+                icon_slots = icon_result["slots"] if icon_result else []
+                specs = label_specs(
+                    ctrlf_label_slots(matches, icon_slots, img.width),
+                    ninja.rates, highlight_best=True)
+                if icon_result:
+                    unrec = (icon_result["unrecognized_rects"]
+                             if self.cfg.get("stash_labels_unrecognized")
+                             else [])
+                print(f"[labels] {len(specs)} ctrl+f label specs")
             if not specs and not self.cfg.get("show_scan_panel", False):
                 # OCR-only hit without positions, or labels off:
                 # one best-pick pill so the scan still answers.

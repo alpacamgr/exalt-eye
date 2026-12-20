@@ -157,7 +157,11 @@ def group_ocr_boxes(boxes: list[tuple]) -> list[tuple]:
             ly=line[2]+line[4]/2
             if abs(cy-ly) <= max(8.0,0.6*max(h,line[4])):
                 # same row: join unless a big panel gap separates them
-                gap=x-(line[1]+line[3])
+                # BOTH sides: a far-right word processed first (slightly
+                # higher cy) must not swallow a left-panel row — that
+                # stretched the Runeshape Chaos rect to the inventory
+                # and its pill landed top-right (2026-12-20).
+                gap=max(line[1]-(x+w), x-(line[1]+line[3]))
                 if gap <= max(90.0,4*max(h,line[4])):
                     line[0].append(word)
                     x0=min(line[1],x); y0=min(line[2],y)
