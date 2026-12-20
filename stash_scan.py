@@ -4006,7 +4006,7 @@ def _rect_overlap(a, b) -> float:
 
 def scan_reward_window(img, names, matrix, price_lookup,
                        coarse=None, progress=None,
-                       template_meta=None) -> dict:
+                       template_meta=None, cancel_event=None) -> dict:
     """Icon-match any mechanic reward window.
 
     Same pipeline as the stash scan (navy slot detection, template
@@ -4028,6 +4028,14 @@ def scan_reward_window(img, names, matrix, price_lookup,
     _scan_t0 = time.monotonic()
     _no_new_streak = 0
     for gi, geometry in enumerate(REWARD_GEOMETRIES):
+        # OCR short-circuit (2026-12-20 log: OCR 0.31-0.42s with
+        # printed-name hits, then 2.5-5.4s of icon geometries all
+        # matched=0): printed panel found, stop between geometries.
+        if cancel_event is not None and cancel_event.is_set():
+            print(f"[timing] reward icon pass cancelled after {gi} "
+                  f"geometries (OCR printed-name hits, "
+                  f"{time.monotonic() - _scan_t0:.2f}s)")
+            break
         # Early stop (Ctrl+F live ~9s, 2026-12-19): geometries are
         # ordered true-Favours-first; once >=3 items are matched
         # and a whole geometry added nothing new, the window's

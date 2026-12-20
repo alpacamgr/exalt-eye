@@ -595,6 +595,25 @@ def merge_scan_matches(ocr_matches, icon_matches):
     return sorted(merged.values(), key=lambda m: -m["total"])
 
 
+def ocr_join_timeout(icon_match_count):
+    """Seconds to wait for Ctrl+F OCR after the icon pass.
+
+    A real reward grid yields many icon matches — OCR is redundant,
+    cap the wait at 1.2s for speed. With 0-2 icon matches it may be
+    a printed panel (Runeshape) plus a false icon match: discarding
+    late OCR left that false pill above/outside the panel
+    (image-0991582a Divine Orb), so wait for OCR properly."""
+    return 1.2 if icon_match_count >= 3 else None
+
+
+def use_icon_result(ocr_match_count, icon_match_count):
+    """Keep icon matches unless OCR found a printed panel and the
+    icon pass only produced sparse (<=2, likely false) matches —
+    those stole/misplaced pills on Runeshape. A real reward grid
+    (>=3 icon matches) is always kept, OCR hit or not."""
+    return ocr_match_count == 0 or icon_match_count >= 3
+
+
 def ctrlf_label_slots(matches, icon_slots, img_width):
     """Slots to label for Ctrl+F: OCR printed-name pills + icon labels.
 
@@ -603,16 +622,39 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
     steal/move its pill. Anything starting in the right inventory
     region (>72% width, same bound as REWARD_REGION) is ignored:
     inventory is Alt+F territory, Ctrl+F stars the reward panel.
-    OCR pill anchor sits right of the printed line. Pure — tested."""
+    OCR pills in one printed list share ONE x column: anchor =
+    max text-right of the cluster + 96 (Pierre 2026-12-20,
+    image-fe6652d4: Chaos pill right edge ~812 vs Exalted ~874
+    because each anchored off its own OCR line end). Rows whose
+    text-rights differ by >160px are separate lists/panels and
+    keep separate columns. Pure — tested."""
     limit = img_width * 0.72
     slots, ocr_names = [], set()
-    for m in matches or []:
-        if m.get("source") == "name" and m.get("rect"):
-            x, y, w, h = m["rect"]
-            if x >= limit:
-                continue
-            ocr_names.add(m["name"])
-            slots.append({**m, "rect": (min(x + w + 96, limit), y, 0, h)})
+    printed = [m for m in matches or []
+               if m.get("source") == "name" and m.get("rect")
+               and m["rect"][0] < limit]
+    anchors = {}
+    cluster, cluster_max = [], None
+    for m in sorted(printed, key=lambda m: m["rect"][0] + m["rect"][2]):
+        right = m["rect"][0] + m["rect"][2]
+        if cluster and right - cluster_max > 160:
+            for c in cluster:
+                anchors[id(c)] = min(cluster_max + 96, limit)
+            cluster, cluster_max = [], None
+        cluster.append(m)
+        cluster_max = right if cluster_max is None else max(cluster_max,
+                                                            right)
+    for c in cluster:
+        anchors[id(c)] = min(cluster_max + 96, limit)
+    for m in printed:
+        x, y, w, h = m["rect"]
+        ocr_names.add(m["name"])
+        # Vertically centred on the text row: fixed 22px pill rect
+        # around the line centre (label_specs anchors bottom-right,
+        # so spec y = centre + 9, pill spans centre-10..centre+10).
+        # image-0991582a Divine pill sat above the row.
+        slots.append({**m, "rect": (anchors[id(m)],
+                                    y + h / 2 - 11, 0, 22)})
     for s in icon_slots or []:
         if s.get("name") in ocr_names:
             continue
@@ -1406,6 +1448,7 @@ class Overlay:
             # failure in either doesn't kill the other.
             self._progress("Screen scan", "Scanning…")
             ocr_state = {"matches": [], "error": None, "seconds": None}
+            ocr_hits = threading.Event()
             def run_ocr():
                 _ot0 = time.monotonic()
                 try:
@@ -1418,6 +1461,10 @@ class Overlay:
                             build_name_index(ninja.categories))
                     ocr_state["matches"] = match_lines(
                         ocr_lines, self._name_index[1])
+                    if ocr_state["matches"]:
+                        # Printed panel: cancel remaining icon
+                        # geometries (they matched=0 for seconds).
+                        ocr_hits.set()
                 except ScanUnavailable as e:
                     ocr_state["error"] = str(e)
                 except Exception as e:  # noqa: BLE001 - icon pass lives
@@ -1432,25 +1479,21 @@ class Overlay:
                 icon_result = scan_reward_window(
                     img, names, matrix, ninja.lookup, coarse=coarse,
                     progress=lambda t: self._progress("Screen scan", t),
-                    template_meta=metas)
+                    template_meta=metas, cancel_event=ocr_hits)
             except (StashScanUnavailable, TradeUnavailable) as e:
                 icon_error = str(e)
             except Exception as e:  # noqa: BLE001 - OCR results still show
                 icon_error = f"icon matching failed: {e}"
                 print(f"[scan] reward icon pass failed: {e!r}")
             _t["icon"] = time.monotonic() - _t_start
-            # OCR join cap (Ctrl+F live ~9s): full-screen ultrawide
-            # OCR (2 tiles + fuzzy match) must not hold the labels
-            # hostage when the icon pass already priced the reward
-            # window. Wait at most 1.2s more; a late OCR result is
-            # discarded (daemon thread, next scan re-OCRs fresh).
-            # With no icon matches (trade window/tooltip), OCR is
-            # the only pass — wait for it properly.
+            # OCR join cap: see ocr_join_timeout — capped only when
+            # the icon pass priced a real reward grid (>=3 matches);
+            # sparse icon matches may be a printed panel + false
+            # match, where OCR must land to place pills on rows.
             _join_t0 = time.monotonic()
-            if icon_result and icon_result.get("matches"):
-                ocr_thread.join(timeout=1.2)
-            else:
-                ocr_thread.join()
+            ocr_thread.join(timeout=ocr_join_timeout(
+                len(icon_result.get("matches") or [])
+                if icon_result else 0))
             _t["ocr_wait"] = time.monotonic() - _join_t0
             print(f"[timing] ctrl+f capture={_t.get('capture', 0):.2f}s "
                   f"prices={_t.get('prices', 0):.2f}s "
@@ -1461,6 +1504,10 @@ class Overlay:
                   f"ocr_alive={ocr_thread.is_alive()}")
             ocr_matches = ocr_state["matches"] if not ocr_thread.is_alive() else []
             ocr_error = ocr_state["error"]
+            if icon_result and not use_icon_result(
+                    len(ocr_matches),
+                    len(icon_result.get("matches") or [])):
+                icon_result = None  # sparse false matches, printed panel
             matches = merge_scan_matches(
                 ocr_matches,
                 icon_result["matches"] if icon_result else [])
