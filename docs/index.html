@@ -7,14 +7,14 @@
 <link rel="icon" type="image/webp" href="assets/logo.webp">
 <link rel="apple-touch-icon" href="assets/logo.webp">
 <title>Exalt Eye — Path of Exile 2 (PoE2) Price-Check Overlay | Whole Stash Priced</title>
-<meta name="description" content="Exalt Eye is a free Path of Exile 2 price-check overlay: Alt+F prices your whole stash and inventory in ~1s, Ctrl+F prices the reward window for every mechanic and stars the best pick. Alpha testers wanted.">
+<meta name="description" content="Exalt Eye is a free Path of Exile 2 price-check overlay: Ctrl+F smart scan auto-detects stash/inventory vs reward window, prices everything, and stars the best reward pick (Alt+F = same scan). Alpha testers wanted.">
 <link rel="canonical" href="https://exalteye-poe2.github.io/exalt-eye/">
 <meta name="robots" content="index,follow">
 <meta name="keywords" content="Path of Exile 2, PoE2, price check overlay, stash pricing, reward pricing, Runeshape, Ritual, Expedition, poe.ninja">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Exalt Eye">
 <meta property="og:title" content="Exalt Eye — Path of Exile 2 price-check overlay">
-<meta property="og:description" content="Price your whole PoE2 stash in ~1s with Alt+F. Ctrl+F prices the reward window for every mechanic and stars the best pick. Free alpha, GGG-policy safe.">
+<meta property="og:description" content="One Ctrl+F press auto-detects stash or reward window and prices it all, best pick starred. Alt+F works too — same scan. Free alpha, GGG-policy safe.">
 <meta property="og:url" content="https://exalteye-poe2.github.io/exalt-eye/">
 <meta property="og:image" content="https://exalteye-poe2.github.io/exalt-eye/hero-scan.jpg">
 <meta name="twitter:card" content="summary_large_image">
@@ -303,7 +303,7 @@
 
   <figure style="margin:0">
     <div class="shot-frame" data-zoom><img src="hero-scan.jpg" alt="Path of Exile 2 with Exalt Eye active: price labels on stash and inventory items, with total-worth pills under each panel"></div>
-    <figcaption class="shot-caption">One <kbd>Alt</kbd>+<kbd>F</kbd> press: price labels on the stash and inventory, with total-worth pills underneath. Labels stay until you click — no timers rushing you. Click any screenshot to enlarge.</figcaption>
+    <figcaption class="shot-caption">One <kbd>Ctrl</kbd>+<kbd>F</kbd> press (smart scan — <kbd>Alt</kbd>+<kbd>F</kbd> is the same): price labels on the stash and inventory, with total-worth pills underneath. Labels stay until you click — no timers rushing you. Click any screenshot to enlarge.</figcaption>
   </figure>
 </header>
 
@@ -320,29 +320,29 @@
     <div class="demos">
     <figure class="demo">
       <div class="demo-frame">
-        <video src="assets/demo.mp4" poster="assets/demo-poster.jpg" width="1280" height="538" autoplay muted loop playsinline preload="metadata" aria-label="Demo video: Exalt Eye logo intro, then pressing Alt+F prices every item in the stash and inventory with total-worth pills under each panel, ending on an alpha testers card"></video>
+        <video src="assets/demo.mp4" poster="assets/demo-poster.jpg" width="1280" height="538" autoplay muted loop playsinline preload="metadata" aria-label="Demo video: Exalt Eye logo intro, then pressing Ctrl+F prices every item in the stash and inventory with total-worth pills under each panel, ending on an alpha testers card"></video>
       </div>
-      <figcaption><kbd>Alt</kbd>+<kbd>F</kbd> — <strong>your whole stash + inventory, priced in about a second.</strong> Real capture, played slightly slowed so you can read the labels.</figcaption>
+      <figcaption><kbd>Ctrl</kbd>+<kbd>F</kbd> — <strong>your whole stash + inventory, priced in about a second.</strong> Smart scan auto-detects the window; <kbd>Alt</kbd>+<kbd>F</kbd> does the same. Real capture, played slightly slowed so you can read the labels.</figcaption>
     </figure>
 
     <figure class="demo">
       <div class="demo-frame">
         <video src="assets/demo-ritual.mp4" poster="assets/demo-ritual-poster.jpg" width="1280" height="538" autoplay muted loop playsinline preload="metadata" aria-label="Demo video: pressing Ctrl+F on any mechanic reward window prices every unique and omen, with the best pick starred"></video>
       </div>
-      <figcaption><kbd>Ctrl</kbd>+<kbd>F</kbd> — <strong>Every mechanic reward priced, best pick starred ★.</strong> Real capture; the scan wait is sped up in this clip.</figcaption>
+      <figcaption>Same <kbd>Ctrl</kbd>+<kbd>F</kbd> on a reward window — <strong>every mechanic reward priced, best pick starred ★.</strong> Real capture; the scan wait is sped up in this clip.</figcaption>
     </figure>
     </div>
 
     <div class="features">
       <article class="feature">
-        <div class="keys"><kbd>Alt</kbd>+<kbd>F</kbd></div>
-        <h3>Stash &amp; inventory scan</h3>
+        <div class="keys"><kbd>Ctrl</kbd>+<kbd>F</kbd></div>
+        <h3>Smart scan: stash &amp; inventory</h3>
         <p>Scans both panels at once and draws a <strong>price label on every recognized item</strong>, with total-worth pills under your stash and inventory. Spot the div hiding in a pile of exalts at a glance.</p>
       </article>
       <article class="feature">
         <div class="keys"><kbd>Ctrl</kbd>+<kbd>F</kbd></div>
-        <h3>Reward window scan</h3>
-        <p>Ritual, Expedition, and other reward windows get the same treatment — every choice priced, and the <strong>best pick starred ★</strong> so you never leave currency on the table.</p>
+        <h3>Smart scan: reward windows</h3>
+        <p>Same Ctrl+F (Alt+F alias) auto-detects the window — Ritual, Expedition, and other reward windows get the same treatment — every choice priced, and the <strong>best pick starred ★</strong> so you never leave currency on the table.</p>
       </article>
       <article class="feature">
         <div class="keys"><kbd>Ctrl</kbd>+<kbd>E</kbd></div>
@@ -399,8 +399,8 @@
     <table class="keys-table">
       <thead><tr><th>Key</th><th>What it does</th></tr></thead>
       <tbody>
-        <tr><td><kbd>Alt</kbd>+<kbd>F</kbd></td><td><strong>Scan stash + inventory</strong> — price labels and total-worth pills</td></tr>
-        <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td><strong>Scan reward window</strong> — Ritual / Expedition / etc., best pick starred ★</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td><strong>Smart scan</strong> — auto-detects stash + inventory (labels + total pills) vs reward window (Ritual / Expedition / etc., best pick starred ★)</td></tr>
+        <tr><td><kbd>Alt</kbd>+<kbd>F</kbd></td><td>Same smart scan (alias)</td></tr>
         <tr><td><kbd>Ctrl</kbd>+<kbd>E</kbd></td><td><strong>Price check</strong> the item under your cursor (poe.ninja + trade API for rares)</td></tr>
         <tr><td><kbd>F3</kbd></td><td><strong>Keybind editor</strong> — click an action, press your combo, done</td></tr>
         <tr><td><kbd>F4</kbd></td><td><strong>Currency exchange helper</strong> — rates and best things to sell</td></tr>
@@ -497,7 +497,7 @@
           <li><strong>Install the dependencies once:</strong> open a terminal in the unzipped folder and run <code>pip install -r requirements.txt</code>.</li>
           <li><strong>Launch it:</strong> on Windows, double-click <code>run.bat</code>; on Linux, run <code>./install.sh</code> once (installs Tesseract + dependencies), then <code>./run.sh</code>. Leave its console window open while you play.</li>
           <li><strong>Set Path of Exile 2 to Windowed Fullscreen</strong> (Options → Graphics) so the labels can draw over the game.</li>
-          <li><strong>Press <kbd>Alt</kbd>+<kbd>F</kbd> in game.</strong> The very first scan downloads the item icons, so give it a moment — after that, scans are fast.</li>
+          <li><strong>Press <kbd>Ctrl</kbd>+<kbd>F</kbd> in game</strong> (<kbd>Alt</kbd>+<kbd>F</kbd> = same smart scan). The very first scan downloads the item icons, so give it a moment — after that, scans are fast.</li>
         </ol>
       </div>
 
