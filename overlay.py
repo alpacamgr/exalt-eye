@@ -36,8 +36,9 @@ from item_parser import parse_item
 from price_sources import (NinjaClient, RateLimited, TradeClient,
                            TradeUnavailable, format_price, price_age_text)
 from screen_scan import ScanUnavailable, build_name_index, capture_screen, \
-    match_lines, merge_ocr_matches, ocr_image_line_boxes, \
-    ocr_left_panel_retry_lines
+    match_lines, merge_ocr_matches, merge_printed_unique_matches, \
+    ocr_image_line_boxes, ocr_left_panel_retry_lines, \
+    unique_collection_matches
 from stash_scan import (DEBUG_PATH, StashScanUnavailable,
                         _load_manifest, _manifest_fresh, detect_inventory_slots,
                         detect_slots,
@@ -594,8 +595,13 @@ def merge_scan_matches(ocr_matches, icon_matches):
 
     OCR name matches and icon matches can both see the same item
     (e.g. a hovered reward: tooltip name + icon). Dedupe by name
-    across sources, keeping the entry with the larger total (icon
-    pass knows the stack count; OCR knows printed xN) — but NOT
+    across sources — but a printed OCR row is authoritative and
+    is NEVER replaced by an icon match: a low-value row (Lesser
+    Jeweller's Orb, 0.06 ex, image-ea6cf05e) loses to any icon
+    false-match with a bigger total, and if that icon rect sits
+    in the right inventory region ctrlf_label_slots then drops
+    it, so the row's pill vanishes entirely. Icon entries only
+    add names OCR didn't print. Also NOT deduped
     within the OCR pass: identical items on separate printed rows
     (Runeshape list) each keep their pill (video 4ca617...).
     Unpriced icon matches (unit_value None) are kept, sorted last.
@@ -618,7 +624,9 @@ def merge_scan_matches(ocr_matches, icon_matches):
                             (ra[1] + ra[3] / 2)
                             - (rb[1] + rb[3] / 2)) > max(24.0, ra[3], rb[3]):
                         continue  # separate row, keep both
-                if entry["total"] > prev["total"]:
+                if prev["source"] == "name" and source == "icon":
+                    pass  # printed row wins; icon must not steal it
+                elif entry["total"] > prev["total"]:
                     merged[i] = entry
                 break
             else:
@@ -1797,6 +1805,26 @@ class Overlay:
                 return False
             names, matrix, coarse, metas = self._templates
             grid = grid_from_config(self.cfg)
+            # Unique Collection cards print owned names in header
+            # bands ("COAT OF RED", unowned "???") that icon
+            # matching cannot see (image-30eddcfb). OCR the stash
+            # panel crop in parallel with the icon passes on the
+            # SAME screenshot; best-effort, join-capped so a slow
+            # OCR never delays stash labels.
+            printed_state = {"matches": []}
+            def run_printed():
+                try:
+                    printed_state["matches"] = \
+                        unique_collection_matches(img, ninja.categories)
+                    if printed_state["matches"]:
+                        print("[unique-tab] printed: " + ", ".join(
+                            m["name"]
+                            for m in printed_state["matches"]))
+                except Exception as e:  # noqa: BLE001 - icon pass lives
+                    print(f"[unique-tab] printed-name OCR failed: {e!r}")
+            printed_thread = threading.Thread(target=run_printed,
+                                              daemon=True)
+            printed_thread.start()
 
             def stage(text):
                 self._progress("Stash scan", text)
@@ -1835,6 +1863,19 @@ class Overlay:
                     inv_future = pool.submit(scan_inventory_part)
                     result, mode = stash_future.result()
                     inv_result = inv_future.result()
+                # Wait for printed-name OCR only when the icon
+                # result is sparse/tiny (Unique Collection tab:
+                # card art matches ~nothing, total <0.01 ex). A
+                # rich normal tab must not pay OCR latency.
+                rich = bool(result and len(result.get("matches", [])) >= 3
+                            and result.get("total_value", 0) > 0.05)
+                printed_thread.join(timeout=0 if rich else 2.5)
+                if printed_thread.is_alive():
+                    print("[unique-tab] printed-name OCR slow, "
+                          "skipping this scan")
+                else:
+                    result = merge_printed_unique_matches(
+                        result, printed_state["matches"])
                 if result is None and inv_result is None:
                     if not report_empty:
                         return False  # smart-scan fallback will run

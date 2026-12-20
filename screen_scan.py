@@ -748,12 +748,63 @@ def left_panel_retry_image(img):
     threshold to black text on white. Polarity follows the crop:
     a dark UI panel (light text) is inverted after thresholding so
     OCR always sees dark-on-light."""
-    from PIL import Image, ImageOps
     w, h = img.size
     x1 = max(1, int(w * RETRY_LEFT_FRACTION))
     y0 = int(h * RETRY_TOP_FRACTION)
     y1 = max(y0 + 1, int(h * RETRY_BOTTOM_FRACTION))
-    crop = img.crop((0, y0, x1, y1)).convert("L")
+    crop, scale = _enhance_ocr_crop(img.crop((0, y0, x1, y1)))
+    return crop, 0, y0, scale
+
+
+def ocr_left_panel_retry_lines(img, ocr_fn=None) -> list[tuple]:
+    """Retry OCR on the enhanced left-panel crop -> grouped lines
+    [(text,x,y,w,h)] in ORIGINAL screenshot coordinates, so pills
+    land on the panel rows exactly like first-pass hits.
+    ocr_fn(crop_img) -> word boxes in crop coords (injectable for
+    tests; default is the real OCR with a hard short timeout)."""
+    crop, ox, oy, scale = left_panel_retry_image(img)
+    if ocr_fn is None:
+        boxes = ocr_image_boxes(crop, timeout=RETRY_TIMEOUT_SECONDS)
+    else:
+        boxes = ocr_fn(crop)
+    mapped = [(text, ox + x / scale, oy + y / scale,
+               bw / scale, bh / scale)
+              for text, x, y, bw, bh in boxes or []]
+    return group_ocr_boxes(mapped)
+
+
+
+# Unique Collection tab (Pierre image-30eddcfb, 2026-12-20): owned
+# uniques are LARGE cards with the name printed in the header band
+# ("COAT OF RED"); unowned cards read "???". Icon matching sees
+# neither (card art is not a slot icon, ghost art is dim), so the
+# tab scanned at <0.01 ex with no pill on the one owned unique.
+# Fix: OCR the stash panel crop during the stash pass and match
+# printed names against UNIQUE categories only. "???" can never
+# match a name, tab labels ("unique", "Trade", category %) are
+# outside the crop or not unique names, and the search box (where
+# a typed unique name would false-positive) is below the crop.
+# Geometry measured on image-30eddcfb (1904x797 = 3440x1440 scaled):
+# panel right ~0.567h, cards 3 across, card w ~0.148h, pitch
+# ~0.159h, header band y ~0.358-0.389h for the first card row,
+# next row headers ~0.634h, search box ~0.75h. UI scales with
+# screen height, so all bounds are height fractions (width-capped
+# for narrow windows). Enhanced crop verified on that screenshot:
+# Otsu+invert renders "COAT OF RED" crisp black-on-white.
+UNIQUE_PANEL_WIDTH_H = 0.58     # crop width (panel ~0.567h)
+UNIQUE_CROP_TOP_H = 0.105       # below the tab-name row
+UNIQUE_CROP_BOTTOM_H = 0.70     # above page count / search box
+UNIQUE_CARD_HALF_W_H = 0.074    # half card width (name is centred)
+UNIQUE_COLUMN_BOUNDS_H = (0.19, 0.35)  # gaps between card columns
+UNIQUE_OCR_TIMEOUT_SECONDS = 4.0
+
+
+def _enhance_ocr_crop(crop):
+    """(enhanced, scale): upscale 2x (capped), Otsu threshold,
+    polarity so OCR sees dark text on light. Shared by the
+    left-panel retry and the Unique Collection crop."""
+    from PIL import Image, ImageOps
+    crop = crop.convert("L")
     scale = min(2.0, OCR_MAX_SIDE / max(crop.width, crop.height))
     if scale > 1.01:
         crop = crop.resize((round(crop.width * scale),
@@ -790,24 +841,132 @@ def left_panel_retry_image(img):
     dark_fraction = sum(hist[:thresh + 1]) / total
     if dark_fraction > 0.55:
         crop = ImageOps.invert(crop)
+    return crop, scale
+
+
+def unique_collection_crop_image(img):
+    """(enhanced_crop, origin_x, origin_y, scale) for the stash
+    panel area where Unique Collection cards print their names."""
+    w, h = img.size
+    x1 = max(1, min(int(w * 0.52), int(h * UNIQUE_PANEL_WIDTH_H)))
+    y0 = int(h * UNIQUE_CROP_TOP_H)
+    y1 = max(y0 + 1, int(h * UNIQUE_CROP_BOTTOM_H))
+    crop, scale = _enhance_ocr_crop(img.crop((0, y0, x1, y1)))
     return crop, 0, y0, scale
 
 
-def ocr_left_panel_retry_lines(img, ocr_fn=None) -> list[tuple]:
-    """Retry OCR on the enhanced left-panel crop -> grouped lines
-    [(text,x,y,w,h)] in ORIGINAL screenshot coordinates, so pills
-    land on the panel rows exactly like first-pass hits.
-    ocr_fn(crop_img) -> word boxes in crop coords (injectable for
-    tests; default is the real OCR with a hard short timeout)."""
-    crop, ox, oy, scale = left_panel_retry_image(img)
+def unique_name_index(categories: dict) -> dict:
+    """{unique display name: divine value}, cheapest variant wins.
+    Only Unique* categories: printed card names are uniques, and
+    restricting the index keeps tab/category labels and currency
+    words in the panel from ever matching."""
+    index: dict[str, float] = {}
+    for cat, rows in (categories or {}).items():
+        if not str(cat).startswith("Unique"):
+            continue
+        for name, value in rows:
+            if name not in index or value < index[name]:
+                index[name] = value
+    return index
+
+
+def unique_collection_matches(img, categories, ocr_fn=None) -> list[dict]:
+    """Printed owned-unique names in the stash panel -> priced
+    matches [{name, count=1, unit_value, total, rect, source}].
+
+    rect is the pill anchor rect for label_specs (bottom-right
+    pinned): right edge at the estimated card right edge (name is
+    centred on the card), bottom just below the header band so
+    the pill sits on the card art's top-right, not over the name.
+    Unowned "???" cards produce no match. Word boxes are grouped
+    per card column so two owned cards on one row never merge
+    into one line (which would lose the second pill).
+    ocr_fn(crop_img) -> word boxes in crop coords (injectable)."""
+    index = unique_name_index(categories)
+    if not index:
+        return []
+    crop, ox, oy, scale = unique_collection_crop_image(img)
     if ocr_fn is None:
-        boxes = ocr_image_boxes(crop, timeout=RETRY_TIMEOUT_SECONDS)
+        boxes = ocr_image_boxes(crop,
+                                timeout=UNIQUE_OCR_TIMEOUT_SECONDS)
     else:
         boxes = ocr_fn(crop)
-    mapped = [(text, ox + x / scale, oy + y / scale,
-               bw / scale, bh / scale)
-              for text, x, y, bw, bh in boxes or []]
-    return group_ocr_boxes(mapped)
+    h = img.height
+    mapped = []
+    for text, x, y, bw, bh in boxes or []:
+        if not any(c.isalpha() for c in (text or "")):
+            continue  # "???", "0%", page numbers: never a name
+        mapped.append((text, ox + x / scale, oy + y / scale,
+                       bw / scale, bh / scale))
+    # Group per card column (boundaries sit in the gaps between
+    # cards, so a centred name never straddles one).
+    bounds = [b * h for b in UNIQUE_COLUMN_BOUNDS_H]
+    columns: dict[int, list] = {}
+    for box in mapped:
+        cx = box[1] + box[3] / 2
+        col = sum(1 for b in bounds if cx > b)
+        columns.setdefault(col, []).append(box)
+    lines = []
+    for col_boxes in columns.values():
+        lines.extend(group_ocr_boxes(col_boxes))
+    panel_w = min(img.width * 0.52, h * UNIQUE_PANEL_WIDTH_H)
+    out = []
+    for m in match_lines(lines, index):
+        rect = m.get("rect")
+        if not rect:
+            continue
+        x, y, w, hh = rect
+        if x + w > panel_w + 0.03 * h:
+            continue  # outside the stash panel (tab list / game)
+        if not (UNIQUE_CROP_TOP_H * h - 4 <= y
+                and y + hh <= UNIQUE_CROP_BOTTOM_H * h + 4):
+            continue
+        cx, cy = x + w / 2, y + hh / 2
+        card_right = cx + UNIQUE_CARD_HALF_W_H * h
+        # Header band bottom ~0.016h below the glyph centre; pill
+        # anchor (its bottom) a pill-height below that, on the art.
+        pill_bottom = cy + 0.016 * h + 36 * (h / 1440)
+        out.append({**m, "count": 1, "total": m["unit_value"],
+                    "source": "printed-unique",
+                    "rect": (x, y, max(1.0, card_right - x),
+                             max(1.0, pill_bottom - y))})
+    return sorted(out, key=lambda m: -m["total"])
+
+
+def merge_printed_unique_matches(result, printed):
+    """Fold printed Unique Collection matches into a stash-scan
+    result (or create one when icon detection found no slots).
+    A name the icon pass already priced in the stash keeps its
+    icon pill only — no double pill / double total. Pure."""
+    if not printed:
+        return result
+    if result is None:
+        result = {"matches": [], "slots": [],
+                  "unrecognized_rects": [], "occupied_cells": 0,
+                  "unmatched_cells": 0, "total_value": 0.0}
+    icon_names = {str(s.get("name", "")).lower()
+                  for s in result.get("slots", [])}
+    for m in printed:
+        if m["name"].lower() in icon_names:
+            continue
+        result.setdefault("slots", []).append(
+            {"name": m["name"], "count": 1,
+             "unit_value": m["unit_value"], "total": m["total"],
+             "rect": m["rect"]})
+        for prev in result["matches"]:
+            if prev["name"] == m["name"]:
+                prev["count"] += 1
+                prev["total"] += m["total"]
+                break
+        else:
+            result["matches"].append(
+                {"name": m["name"], "count": 1,
+                 "unit_value": m["unit_value"], "total": m["total"]})
+        result["total_value"] = result.get("total_value", 0.0) \
+            + m["total"]
+        result["occupied_cells"] = result.get("occupied_cells", 0) + 1
+    result["matches"].sort(key=lambda m: -m["total"])
+    return result
 
 
 def ocr_image(img, lossless: bool = False) -> list[str]:
