@@ -3366,7 +3366,7 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
                         timing.get("searched_before", 0) + len(searched_rects)
                     timing["searched_after"] = \
                         timing.get("searched_after", 0) + len(_kept)
-                searched_rects = _kept
+                searched_rects = _kept[:20]
         except Exception:  # noqa: BLE001 - pruning must never break scan
             pass
     searched = {id(r) for r in searched_rects}
@@ -3458,6 +3458,7 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
     # excluded from matched/unmatched accounting.
     consumed: set[int] = set()
     unique_hit_idx: set[int] = set()
+    unique_tried_rects: list = []
     if img is not None and template_meta and any(h is None for h in hits):
         scale = img.size[1] / _REF_H
         by_footprint: dict[tuple[int, int], list[int]] = {}
@@ -3525,6 +3526,9 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
                                .startswith("Unique")
                                for j in inside):
                             continue
+                    if reward and (_near_dup((x, y, uw, uh), tried_rects)
+                                   or _slot_bg_fraction(img, (x, y, uw, uh)) < 0.18):
+                        continue
                     raw.append((i, inside, (x, y, uw, uh),
                                 img.crop((x, y, x + uw, y + uh)),
                                 (cols, rows)))
@@ -3573,6 +3577,10 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
                 # outset crop variant is needed too. Other
                 # footprints keep the tight search (speed +
                 # overfit guard).
+                if reward and len(ks) > 24:
+                    _order = sorted(range(len(ks)), key=lambda t: -(initials[t][1] if initials[t] else 0.0))[:24]
+                    ks = [ks[t] for t in _order]; initials = [initials[t] for t in _order]
+                unique_tried_rects.extend(raw[k][2] for k in ks)
                 gate = 0.30 if fp == (1, 2) else 0.38
                 best_by_k = _unique_trial_search(
                     img, raw, ks, initials, gate, fp,
@@ -3682,7 +3690,10 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
         cand_idx = [i for i, hit in enumerate(hits)
                     if hit is None and i not in consumed
                     and occupied[i][1] is not None
+                    and not (reward and _near_dup(occupied[i][1], tried_rects))
                     and (sweeps or not _ghost_dim(occupied[i][0]))]
+        if reward:
+            unique_tried_rects.extend(occupied[i][1] for i in cand_idx)
         bests = _unique_best_batch(
             [occupied[i][0] for i in cand_idx], names, template_meta,
             (1, 1))
@@ -3952,7 +3963,7 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
                                    if h is None and r is not None
                                    and j not in consumed
                                    and not _count_ghost(_c)],
-            "tried_rects": searched_rects,
+            "tried_rects": searched_rects + unique_tried_rects,
             "total_value": sum(m["total"] for m in matches)}
 
 
@@ -4023,7 +4034,7 @@ def scan_reward_window(img, names, matrix, price_lookup,
         # geometry is found — compact/large fallbacks only burn
         # ~1s each re-searching rare gear/empty cells. Windows
         # nothing matches yet still try every geometry.
-        if gi >= 2 and len(matched) >= 3 and _no_new_streak >= 1:
+        if gi >= 2 and len(matched) >= 3 and (_no_new_streak >= 1 or time.monotonic() - _scan_t0 > 5.0):
             print(f"[timing] reward early-stop after {gi} geometries "
                   f"({len(matched)} matched, "
                   f"{time.monotonic() - _scan_t0:.2f}s)")
