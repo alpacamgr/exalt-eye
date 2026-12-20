@@ -4030,7 +4030,8 @@ def _rect_overlap(a, b) -> float:
 
 def scan_reward_window(img, names, matrix, price_lookup,
                        coarse=None, progress=None,
-                       template_meta=None, cancel_event=None) -> dict:
+                       template_meta=None, cancel_event=None,
+                       time_budget: float = 2.5) -> dict:
     """Icon-match any mechanic reward window.
 
     Same pipeline as the stash scan (navy slot detection, template
@@ -4051,6 +4052,7 @@ def scan_reward_window(img, names, matrix, price_lookup,
     tried_rects: list = []
     _scan_t0 = time.monotonic()
     _no_new_streak = 0
+    _huge_slots = False  # >220 slots = false-slot explosion, no window
     for gi, geometry in enumerate(REWARD_GEOMETRIES):
         # OCR short-circuit (2026-12-20 log: OCR 0.31-0.42s with
         # printed-name hits, then 2.5-5.4s of icon geometries all
@@ -4066,10 +4068,32 @@ def scan_reward_window(img, names, matrix, price_lookup,
         # geometry is found — compact/large fallbacks only burn
         # ~1s each re-searching rare gear/empty cells. Windows
         # nothing matches yet still try every geometry.
-        if gi >= 2 and len(matched) >= 3 and (_no_new_streak >= 1 or time.monotonic() - _scan_t0 > 5.0):
+        # Pierre 2026-12-20 log: 16.99s — geometry 0 matched 2,
+        # geometry 1 added 0, geometries 2-5 burned ~12s adding
+        # nothing (early-stop required >=3 matched). Two geometries
+        # tried and the second added nothing = window geometry
+        # found (or false matches); stop. Huge slot counts
+        # (293-378 false slots on map/inventory screens) cap at
+        # 2 geometries, and a hard time budget bounds the rest:
+        # compact/large fallbacks only run while still fast.
+        _elapsed = time.monotonic() - _scan_t0
+        # >=3 matched: a stash/compact-geometry window can
+        # partially match 1-2 items at Favours geometry and only
+        # reveal the rest at its own geometry (test_reward_
+        # window_geometries) — few matches must keep searching.
+        # The 16.99s log case (matched 2) is caught by the
+        # huge-slot cap below instead (293 false slots).
+        if gi >= 2 and len(matched) >= 3 and _no_new_streak >= 1:
             print(f"[timing] reward early-stop after {gi} geometries "
-                  f"({len(matched)} matched, "
-                  f"{time.monotonic() - _scan_t0:.2f}s)")
+                  f"({len(matched)} matched, {_elapsed:.2f}s)")
+            break
+        if gi >= 2 and _huge_slots:
+            print(f"[timing] reward slot-cap stop after {gi} "
+                  f"geometries ({_elapsed:.2f}s)")
+            break
+        if gi >= 1 and _elapsed > time_budget:
+            print(f"[timing] reward time-budget stop after {gi} "
+                  f"geometries ({_elapsed:.2f}s > {time_budget}s)")
             break
         _gt0 = time.monotonic()
         # Unsnapped raw grid slots included: navy snap can pull a
@@ -4077,6 +4101,8 @@ def scan_reward_window(img, names, matrix, price_lookup,
         # leaving no candidate at the true origin — see detect_slots.
         slots = detect_slots(img, REWARD_REGION, geometry,
                              include_unsnapped=True)
+        if len(slots) > 220:
+            _huge_slots = True
         _detect_s = time.monotonic() - _gt0
         if not slots:
             print(f"[timing] geometry {geometry}: no slots "
