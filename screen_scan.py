@@ -129,7 +129,7 @@ _MATCH_INDEX_CACHE: dict = {}
 
 
 def _normalized_name_index(name_index: dict):
-    """(norm_names, by_first_word), cached per name_index object.
+    """(norm_names, by_token), cached per name_index object.
 
     The overlay reuses one name index per poe.ninja fetch; rebuilding
     the normalized structures cost a full pass over ~1100 names on
@@ -150,16 +150,21 @@ def _normalized_name_index(name_index: dict):
     # Longest first so "Greater Exalted Orb" beats "Exalted Orb" when
     # both are substrings of the same line.
     norm_names.sort(key=lambda t: -len(t[0]))
-    # First-word index: a substring hit's first word must appear in the
-    # line, so per line we only test a handful of candidates instead of
-    # every known item (557+ names x every OCR line was ~2ms/line).
-    by_first_word: dict[str, list] = {}
+    # Token index (any word, not just the first): OCR can misread
+    # the FIRST word of a printed name ("Lessar Jeweller's Orb",
+    # image-ea6cf05e Lesser row missing its pill) while the rest
+    # reads clean — a first-word index then never even candidates
+    # the true name for the token-window fuzzy below. Stopwords
+    # excluded so "of"/"the" lines don't candidate half the index.
+    by_token: dict[str, list] = {}
     for entry in norm_names:
-        by_first_word.setdefault(entry[0].split(" ", 1)[0], []).append(entry)
+        for tok in set(entry[0].split()):
+            if len(tok) >= 3 and tok not in ("the", "and"):
+                by_token.setdefault(tok, []).append(entry)
     _MATCH_INDEX_CACHE.clear()
     _MATCH_INDEX_CACHE[id(name_index)] = (name_index, norm_names,
-                                          by_first_word)
-    return norm_names, by_first_word
+                                          by_token)
+    return norm_names, by_token
 
 
 def group_ocr_boxes(boxes: list[tuple]) -> list[tuple]:
@@ -252,7 +257,7 @@ def match_lines(lines: list, name_index: dict,
     seen wins) — identical items on separate rows each keep a match
     so every printed row gets its pill.
     """
-    norm_names, by_first_word = _normalized_name_index(name_index)
+    norm_names, by_token = _normalized_name_index(name_index)
 
     found: list[dict] = []
     for entry in lines:
@@ -279,8 +284,15 @@ def match_lines(lines: list, name_index: dict,
         if "s" in tokens:
             line_variants.append(
                 " ".join(t for t in tokens if t != "s"))
-        candidates = [e for w in set(tokens)
-                      for e in by_first_word.get(w, ())]
+        # Dedupe: a name sharing two tokens with the line would
+        # otherwise be tested twice per pass.
+        _seen = set()
+        candidates = []
+        for w in set(tokens):
+            for e in by_token.get(w, ()):
+                if id(e) not in _seen:
+                    _seen.add(id(e))
+                    candidates.append(e)
         candidates.sort(key=lambda t: -len(t[0]))
         for variant in line_variants:
             padded = f" {variant} "
@@ -294,22 +306,37 @@ def match_lines(lines: list, name_index: dict,
         #     with a small OCR misread ("greater jeweler orb" plus
         #     panel text) — whole-line fuzzy below can never clear
         #     the threshold once extra words dilute the ratio.
-        #     Candidates share an exact first word with the line;
-        #     windows are the name's token count, bar is strict.
+        #     Candidates share an exact token with the line (not
+        #     necessarily the first — "Lessar Jeweller Orb" in a
+        #     grouped line, image-ea6cf05e); windows are the name's
+        #     token count, bar is strict, and a window must share
+        #     an exact token with the name so unrelated windows
+        #     can't fuzzy in.
         if hit is None and len(tokens) >= 2:
             best_ratio, best = 0.88, None
+            token_set = set(tokens)
             for norm_name, name, value in candidates:
                 ntok = norm_name.split()
                 if len(ntok) < 2:
+                    continue
+                # Speed + precision prune: token-index candidates
+                # sharing only one non-first token with the line
+                # ("orb" alone candidates every orb) almost never
+                # window-match; a real misread shares >=2 tokens
+                # or its exact first token.
+                if len(set(ntok) & token_set) < 2 \
+                        and ntok[0] not in token_set:
                     continue
                 for variant in line_variants:
                     vtokens = variant.split()
                     if len(ntok) > len(vtokens):
                         continue
+                    ntok_set = set(ntok)
                     for i in range(len(vtokens) - len(ntok) + 1):
-                        if vtokens[i] != ntok[0]:
+                        wtokens = vtokens[i:i + len(ntok)]
+                        if not ntok_set.intersection(wtokens):
                             continue
-                        window = " ".join(vtokens[i:i + len(ntok)])
+                        window = " ".join(wtokens)
                         sm = SequenceMatcher(None, window, norm_name)
                         if sm.quick_ratio() < best_ratio:
                             continue

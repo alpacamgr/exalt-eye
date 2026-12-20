@@ -2784,7 +2784,7 @@ def _navy_integral(img):
     return ii, mask.shape
 
 
-def detect_slots(img, region=(0.0, 0.105, 0.262, 0.72),
+def detect_slots(img, region=(0.0, 0.105, 0.262, 0.86),
                  geometry=None,
                  include_unsnapped: bool = False
                  ) -> list[tuple[int, int, int, int]]:
@@ -2822,6 +2822,18 @@ def detect_slots(img, region=(0.0, 0.105, 0.262, 0.72),
         components = hit[2]
     else:
         x1, y1 = int(width * region[2]), int(height * region[3])
+        if region[0] == 0.0 and region[2] <= 0.27:
+            # Stash panel width scales with screen HEIGHT (UI
+            # scale), not width: 0.262 of width is the panel edge
+            # only on 3440x1440 ultrawide. On 16:9 (1920x1080 /
+            # 2560x1440) that cut the panel's right columns off —
+            # Unique Collection tab included (Dimityr, Linux,
+            # 2026-12-20). Panel edge ~0.63 of height at 1440p
+            # reference; cap at half the width so the inventory
+            # panel can never enter the stash region. Region
+            # bottom 0.86 (was 0.72): tall special-tab pages
+            # (unique collection) run below 0.72 of height.
+            x1 = max(x1, min(int(width * 0.52), int(height * 0.63)))
         # Crop BEFORE the navy test — full-frame int16 math wasted.
         a = np.asarray(img.crop((x0, y0, x1, y1))).astype(np.int16)
         # Occupied slot background: navy, or dark red (reward
@@ -2888,7 +2900,7 @@ def _navy_mask(img):
 
 
 def _slot_bg_mask_array(a):
-    """Navy OR dark-red occupied-slot background (int16 HxWx3).
+    """Navy, dark-red OR unique-brown slot background (HxWx3).
 
     Reward items occasionally sit on dark red instead of navy
     (Empire's Grasp gloves, Pierre's Favours 2026-12-19, bg
@@ -2905,7 +2917,19 @@ def _slot_bg_mask_array(a):
            & (a[:, :, 1] < 20) & (a[:, :, 2] < 20)
            & (a[:, :, 0] > a[:, :, 1] + 22)
            & (a[:, :, 0] > a[:, :, 2] + 22))
-    return navy | red
+    # Unique-rarity slot background is brown/gold, not navy:
+    # owned uniques in the Unique Collection tab (and unique gear
+    # generally) were invisible to navy-only detection, so the
+    # unique tab scanned as empty (Dimityr, 2026-12-20). Bounds
+    # are strict (warm, dim, R>G>B) to keep panel wood/scenery
+    # out; ghost (unowned) slots stay dimmer and are rejected
+    # downstream by _ghost_dim at match level.
+    unique_bg = ((a[:, :, 0] >= 42) & (a[:, :, 0] < 118)
+                 & (a[:, :, 1] >= 26) & (a[:, :, 1] < 78)
+                 & (a[:, :, 2] < 48)
+                 & (a[:, :, 0] > a[:, :, 1] + 14)
+                 & (a[:, :, 1] > a[:, :, 2] + 8))
+    return navy | red | unique_bg
 
 
 _SLOT_BG_II_CACHE: dict = {}
