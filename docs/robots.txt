@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://exalteye-poe2.github.io/exalt-eye/sitemap.xml
