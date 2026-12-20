@@ -9,7 +9,7 @@ Free alpha overlay: **Alt+F** prices your entire stash tab + inventory in ~1 sec
 ![Stash scan](docs/hero-scan.jpg)
 ![Ritual rewards, best pick starred](docs/reward-scan.jpg)
 
-Website + download: https://muse.ai/s/exalt-eye-wxs6xe3kxp0d4u/IatDJJs3H_2ip13h45G6GE3y4rThwgPx03sJovzGciQ
+Website + download: https://exalteye-poe2.github.io/exalt-eye/
 Instagram: [@exalteye.poe2](https://www.instagram.com/exalteye.poe2)
 Support / bug reports: **exalteye@muse.ai**
 
