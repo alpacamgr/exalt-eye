@@ -6,20 +6,22 @@ How it works:
 - Price check: you press ONE hotkey while hovering an item. The app sends
   Ctrl+C (the game's own copy-item shortcut), reads the clipboard text,
   and prices it via poe.ninja + the official trade API.
-- Screen scan (Ctrl+F): ONE screenshot, two passes on it — OCR of
-  visible item NAMES (trade window, tooltips, listings) plus icon
-  matching of the reward-window grid (mechanic reward windows show bare icons, names only on hover), with a price label
-  drawn on each recognized reward icon, best pick starred.
-  Alt+F/Ctrl+F are labels-only by default (total pills on Alt+F);
+- Smart scan (Ctrl+F, Alt+F = same scan, kept as an alias): ONE
+  screenshot. Cheap probes on it (stash-region slots + inventory
+  panel) decide stash+inventory vs reward/printed window; the
+  other pass runs as fallback on the SAME screenshot if the first
+  finds nothing. Reward/printed = OCR of visible item NAMES plus
+  icon matching of the reward grid, best pick starred. Labels-only
+  by default (total pills on stash scans);
   "show_scan_panel": true in config.json restores the full panel.
   No constant screenshots, no memory reading.
 
-Run:  ./run.sh   (Linux alpha; see README.md)
+Run:  python overlay.py        (see README.md)
 """
 from __future__ import annotations
 
+import ctypes
 import json
-import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -28,21 +30,18 @@ import tkinter as tk
 import webbrowser
 from pathlib import Path
 
-from platform_linux import (GlobalClickWatcher, PynputHotkeyBackend,
-                            make_click_through, read_clipboard,
-                            session_type)
-
-# Global hotkeys + sending Ctrl+C (pynput, X11/XWayland).
-hotkey_backend = PynputHotkeyBackend()
+import keyboard  # global hotkeys + sending Ctrl+C
 
 from item_parser import parse_item
 from price_sources import (NinjaClient, RateLimited, TradeClient,
                            TradeUnavailable, format_price, price_age_text)
 from screen_scan import ScanUnavailable, build_name_index, capture_screen, \
-    match_lines, merge_ocr_matches, ocr_image_line_boxes, \
-    ocr_left_panel_retry_lines
+    match_lines, merge_ocr_matches, merge_printed_unique_matches, \
+    ocr_image_line_boxes, ocr_left_panel_retry_lines, \
+    unique_collection_matches
 from stash_scan import (DEBUG_PATH, StashScanUnavailable,
-                        _load_manifest, _manifest_fresh, detect_slots,
+                        _load_manifest, _manifest_fresh, detect_inventory_slots,
+                        detect_slots,
                         ensure_icons, grid_from_config,
                         load_templates_with_meta, prewarm_uniques,
                         scan_inventory, scan_reward_window, scan_slots,
@@ -120,8 +119,8 @@ def load_config() -> dict:
 # (config key, label shown in the editor). Order = editor order.
 HOTKEY_ACTIONS = (
     ("hotkey_price_check", "Price check (hover item)"),
-    ("hotkey_scan", "Screen / reward scan"),
-    ("hotkey_stash_scan", "Stash + inventory scan"),
+    ("hotkey_scan", "Smart scan (stash / reward / printed)"),
+    ("hotkey_stash_scan", "Smart scan (alias)"),
     ("hotkey_exchange", "Currency exchange helper"),
     ("hotkey_currency", "Currency panel"),
     ("hotkey_expedition", "Expedition panel"),
@@ -225,7 +224,7 @@ def hotkey_warnings(combo: str, config_key: str = "") -> list:
     if combo == "alt+f4":
         warns.append("Alt+F4 closes the focused window.")
     if combo.startswith("win+"):
-        warns.append("Super/Win combos are often reserved by the desktop.")
+        warns.append("Win combos are often reserved by Windows.")
     if combo == "esc" and config_key != "hotkey_hide":
         warns.append("Esc also closes game windows/menus.")
     if "+" not in combo and len(combo) == 1 and combo.isalnum():
@@ -312,7 +311,7 @@ def combo_from_tk_event(keysym: str, state: int):
     if state & 0x40:
         mods.append("win")
     # Shifted punctuation reports the shifted glyph; keep the base
-    # key so the bind matches what pynput sees.
+    # key so the bind matches what `keyboard` sees.
     shifted = {"!": "1", "@": "2", "#": "3", "$": "4", "%": "5",
                "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
                "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\",
@@ -385,6 +384,96 @@ def should_hide_on_click(now: float, armed_at, x: int, y: int,
         if bx <= x < bx + bw and by <= y < by + bh:
             return False
     return True
+
+
+class GlobalClickWatcher:
+    """Windows WH_MOUSE_LL hook reporting mouse-button presses.
+
+    Observe-only: the callback always forwards via CallNextHookEx, so
+    clicks are never blocked or delayed beyond a trivial check, and
+    nothing is sent to the game. Injected (synthetic) clicks are
+    ignored. No-op off Windows. Runs its own message-loop thread."""
+
+    _DOWN_MESSAGES = (0x0201, 0x0204, 0x0207, 0x020B)  # L/R/M/X down
+    _LLMHF_INJECTED = 0x1
+
+    def __init__(self, callback):
+        self._callback = callback
+        self._hook = None
+        self._proc = None  # keep alive for the hook's lifetime
+
+    def start(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        threading.Thread(target=self._run, daemon=True,
+                         name="click-watcher").start()
+        return True
+
+    def _run(self):
+        try:
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+        except Exception as e:  # noqa: BLE001 - feature just stays off
+            print(f"[auto-hide] click watcher unavailable: {e!r}")
+            return
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        class MSLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [("pt", POINT),
+                        ("mouseData", ctypes.c_uint32),
+                        ("flags", ctypes.c_uint32),
+                        ("time", ctypes.c_uint32),
+                        ("dwExtraInfo", ctypes.c_size_t)]
+
+        class MSG(ctypes.Structure):
+            _fields_ = [("hwnd", ctypes.c_void_p),
+                        ("message", ctypes.c_uint),
+                        ("wParam", ctypes.c_size_t),
+                        ("lParam", ctypes.c_ssize_t),
+                        ("time", ctypes.c_uint32),
+                        ("pt", POINT)]
+
+        hookproc = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, ctypes.c_int,
+            ctypes.c_size_t, ctypes.c_ssize_t)
+        user32.CallNextHookEx.restype = ctypes.c_ssize_t
+        user32.CallNextHookEx.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_size_t, ctypes.c_ssize_t]
+        user32.SetWindowsHookExW.restype = ctypes.c_void_p
+        user32.SetWindowsHookExW.argtypes = [
+            ctypes.c_int, hookproc, ctypes.c_void_p, ctypes.c_uint]
+        kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+        kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+
+        def proc(n_code, w_param, l_param):
+            try:
+                if n_code >= 0 and w_param in self._DOWN_MESSAGES:
+                    info = ctypes.cast(
+                        l_param,
+                        ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                    if not info.flags & self._LLMHF_INJECTED:
+                        self._callback(info.pt.x, info.pt.y)
+            except Exception:  # noqa: BLE001 - never break the hook
+                pass
+            return user32.CallNextHookEx(
+                self._hook, n_code, w_param, l_param)
+
+        self._proc = hookproc(proc)
+        self._hook = user32.SetWindowsHookExW(
+            14, self._proc, kernel32.GetModuleHandleW(None), 0)
+        if not self._hook:
+            print("[auto-hide] click watcher hook failed; "
+                  "click-to-hide off (Esc still works)")
+            return
+        print("[auto-hide] click watcher active "
+              "(scan results hide on click)")
+        msg = MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
 
 
 # --------------------------------------------------------------------------
@@ -506,8 +595,13 @@ def merge_scan_matches(ocr_matches, icon_matches):
 
     OCR name matches and icon matches can both see the same item
     (e.g. a hovered reward: tooltip name + icon). Dedupe by name
-    across sources, keeping the entry with the larger total (icon
-    pass knows the stack count; OCR knows printed xN) — but NOT
+    across sources — but a printed OCR row is authoritative and
+    is NEVER replaced by an icon match: a low-value row (Lesser
+    Jeweller's Orb, 0.06 ex, image-ea6cf05e) loses to any icon
+    false-match with a bigger total, and if that icon rect sits
+    in the right inventory region ctrlf_label_slots then drops
+    it, so the row's pill vanishes entirely. Icon entries only
+    add names OCR didn't print. Also NOT deduped
     within the OCR pass: identical items on separate printed rows
     (Runeshape list) each keep their pill (video 4ca617...).
     Unpriced icon matches (unit_value None) are kept, sorted last.
@@ -530,7 +624,9 @@ def merge_scan_matches(ocr_matches, icon_matches):
                             (ra[1] + ra[3] / 2)
                             - (rb[1] + rb[3] / 2)) > max(24.0, ra[3], rb[3]):
                         continue  # separate row, keep both
-                if entry["total"] > prev["total"]:
+                if prev["source"] == "name" and source == "icon":
+                    pass  # printed row wins; icon must not steal it
+                elif entry["total"] > prev["total"]:
                     merged[i] = entry
                 break
             else:
@@ -639,133 +735,223 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
     return slots
 
 
-def _log_display_session():
-    """Print session/scaling diagnostics (Linux alpha).
 
-    There is no DPI-awareness call to make: Tk coordinates are X11
-    pixels, screenshot pixels must match them 1:1. Fractional
-    scaling (125%/150%) breaks that match — README asks for 100%
-    scaling on the game monitor for the alpha."""
-    kind = session_type() or "unknown"
-    print(f"[display] session={kind} "
-          f"DISPLAY={os.environ.get('DISPLAY', '')!r} "
-          f"WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY', '')!r}")
-    if kind == "wayland":
-        print("[display] Wayland: global hotkeys/clicks, silent "
-              "screenshot, window positioning and click-through "
-              "are restricted by design — X11 session recommended.")
+def classify_smart_scan(stash_slots, inventory_present, img_width):
+    """'stash' or 'reward' from cheap probes on the one screenshot.
+
+    Stash signature: many occupied slots in the left stash region
+    starting near the left edge (stash panel is flush left; reward
+    windows sit inset/centred) AND the fixed inventory panel open
+    on the right — opening the stash always opens inventory too.
+    A dense left-edge grid alone (>=12 slots, >=3 rows) also counts
+    (inventory probe can miss at odd UI scales). Everything else —
+    reward grids, printed-name panels, trade window, ground labels
+    — goes to the reward/printed pass. Pure — unit tested.
+    Misclassification is not fatal: smart scan falls back to the
+    other pass on the same screenshot when the first finds nothing.
+    Known limit: a vendor window with inventory open can look like
+    a stash (left grid + inventory) — it then gets stash-style
+    labels + totals instead of a starred best pick."""
+    slots = list(stash_slots or [])
+    if not slots or not img_width:
+        return "reward"
+    x_min = min(r[0] for r in slots) / img_width
+    rows = len({round(r[1] / max(1, r[3])) for r in slots})
+    if len(slots) >= 6 and inventory_present and x_min <= 0.07:
+        return "stash"
+    if len(slots) >= 12 and rows >= 3 and x_min <= 0.05:
+        return "stash"
+    return "reward"
 
 
-def _safe_attr(win, name, value):
-    """win.attributes() that never raises (Wayland Tk rejects some)."""
+def _set_dpi_awareness():
+    """Per-monitor DPI awareness BEFORE any Tk window exists.
+
+    Without it, on a scaled display tkinter coordinates are virtualized
+    (e.g. 2752x1152 at 125%) while screenshots/slot rects are physical
+    pixels (3440x1440) — label pills land off-slot or off-screen and
+    the fullscreen label window doesn't cover the game. Pierre's
+    labels printed "shown 3440x1440" but were invisible (2026-12-19)."""
     try:
-        win.attributes(name, value)
-        return True
-    except Exception:  # noqa: BLE001 - cosmetic only
-        return False
-
-
-def pill_window_rect(spec_x, spec_y, width, height):
-    """Top-left (x, y) for a label pill window: RIGHT edge pinned to
-    spec_x + 4 and bottom to spec_y + 1, so printed-list pills share
-    one right pixel column regardless of text width (same geometry
-    as the Windows canvas pills). Pure."""
-    return (round(spec_x + 4 - width), round(spec_y + 1 - height))
+        import ctypes
+        try:
+            # PROCESS_PER_MONITOR_DPI_AWARE = 2 (Win 8.1+)
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            print("[labels] DPI awareness: per-monitor")
+            return
+        except Exception:
+            pass
+        ctypes.windll.user32.SetProcessDPIAware()
+        print("[labels] DPI awareness: system")
+    except Exception as e:  # noqa: BLE001 - non-Windows / old Windows
+        print(f"[labels] DPI awareness not set: {e!r}")
 
 
 class LabelOverlay:
-    """Price labels as small borderless pill windows (Linux).
+    """Transparent click-through fullscreen canvas for slot labels.
 
-    The Windows build draws on one fullscreen color-keyed canvas;
-    Tk on Linux has no -transparentcolor, so each label/total is
-    its own tiny always-on-top Toplevel sized to its text. X11
-    input-shape click-through is applied best-effort (python-xlib);
-    without it a pill blocks clicks only on its own rectangle and
-    Esc/click-to-hide clears everything. On native Wayland the
-    compositor may ignore positioning/topmost entirely — X11 is
-    the supported alpha setup."""
+    Windows: magenta color-key transparency + WS_EX_TRANSPARENT /
+    WS_EX_NOACTIVATE via ctypes so labels never block clicks or steal
+    focus from the game. The window is created lazily at first draw
+    and mapped BEFORE items are drawn: creating it withdrawn at
+    startup and applying click-through styles to an unmapped window
+    left it invisible on Pierre's PC (2026-12-19) even though the
+    console said "label window shown"."""
+
+    KEY = "#ff00ff"  # transparency color key (never used in labels)
 
     def __init__(self, root):
         self.root = root
-        self._windows = []
-        self._click_through_warned = False
+        self.win = None
+        self.canvas = None
 
-    def _pill(self, text, color, font, right_x, bottom_y,
-              border_width=1, pad_x=4, fixed_height=None,
-              center_x=None, center_y=None):
+    def _ensure_window(self):
+        if self.win is not None:
+            return
         win = tk.Toplevel(self.root)
         win.overrideredirect(True)
-        _safe_attr(win, "-topmost", True)
-        label = tk.Label(win, text=text, font=font, fg=color,
-                         bg="#14100c", padx=pad_x, pady=0,
-                         highlightthickness=border_width,
-                         highlightbackground="#c8a24a",
-                         highlightcolor="#c8a24a", borderwidth=0)
-        label.pack()
-        win.update_idletasks()
-        width = win.winfo_reqwidth()
-        height = fixed_height or win.winfo_reqheight()
-        if center_x is not None:
-            x = round(center_x - width / 2)
-            y = round(center_y - height / 2)
-        else:
-            x, y = pill_window_rect(right_x, bottom_y, width, height)
-        win.geometry(f"{width}x{height}+{x}+{y}")
+        win.attributes("-topmost", True)
+        win.geometry(f"{win.winfo_screenwidth()}x"
+                     f"{win.winfo_screenheight()}+0+0")
+        self.canvas = tk.Canvas(win, bg=self.KEY, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.win = win
+        # Map first, THEN color-key + click-through: attributes and
+        # ex-styles applied to a withdrawn window don't reliably stick.
         win.deiconify()
-        win.lift()
-        _safe_attr(win, "-topmost", True)
         win.update_idletasks()
-        if not make_click_through(win) and \
-                not self._click_through_warned:
-            self._click_through_warned = True
-            print("[labels] click-through unavailable (Wayland or "
-                  "no python-xlib); pills block only their own "
-                  "rectangle, Esc hides them")
-        self._windows.append(win)
-        return win
+        try:
+            win.attributes("-transparentcolor", self.KEY)
+        except tk.TclError as e:
+            print(f"[labels] transparentcolor failed: {e!r}")
+        self._click_through()
+        print(f"[labels] window created: screen "
+              f"{win.winfo_screenwidth()}x{win.winfo_screenheight()}, "
+              f"tk scaling={win.tk.call('tk', 'scaling')}")
+
+    def _hwnd(self):
+        import ctypes
+        hwnd = self.win.winfo_id()
+        parent = ctypes.windll.user32.GetParent(hwnd)
+        return parent or hwnd
+
+    def _click_through(self):
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            hwnd = self._hwnd()
+            GWL_EXSTYLE = -20
+            WS_EX_LAYERED = 0x00080000
+            WS_EX_TRANSPARENT = 0x00000020
+            WS_EX_NOACTIVATE = 0x08000000
+            # 64-bit correct: SetWindowLongW truncates the pointer-sized
+            # value; use the Ptr variant with explicit signatures.
+            user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND,
+                                                 ctypes.c_int]
+            user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND,
+                                                 ctypes.c_int,
+                                                 ctypes.c_ssize_t]
+            style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongPtrW(
+                hwnd, GWL_EXSTYLE,
+                style | WS_EX_LAYERED | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE)
+            # Force topmost in the Win32 z-order too (tk -topmost alone
+            # can lose to a borderless-fullscreen game).
+            HWND_TOPMOST = -1
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE = 0x2, 0x1, 0x10
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        except Exception as e:  # noqa: BLE001 - labels still work
+            print(f"[labels] click-through setup failed: {e!r} "
+                  "(labels still draw; Esc hides them)")
 
     def draw(self, specs, unrecognized_rects=(), totals=()):
         print(f"[labels] drawing {len(specs)} price labels; "
               f"first specs: {specs[:3]}")
         try:
-            self.hide()
-            font = ("DejaVu Sans", 11, "bold")
+            self._ensure_window()
+            self.win.geometry(f"{self.win.winfo_screenwidth()}x"
+                              f"{self.win.winfo_screenheight()}+0+0")
+            self.win.deiconify()
+            self.win.update_idletasks()
+            try:
+                self.win.attributes("-transparentcolor", self.KEY)
+            except tk.TclError:
+                pass
+            c = self.canvas
+            c.delete("all")
+            font = ("Segoe UI", 11, "bold")
             for x, y, text, color in specs:
-                self._pill(text, color, font, x, y)
+                tid = c.create_text(x, y, text=text, font=font,
+                                    anchor="se", fill=color)
+                bbox = c.bbox(tid)
+                if bbox:
+                    pill = c.create_rectangle(
+                        *label_pill_rect(bbox, x),
+                        fill="#14100c", outline="#c8a24a", width=1)
+                    c.tag_lower(pill, tid)
             for x, y, w, h in unrecognized_rects:
-                self._pill("?", "#8a7f68", font, x + w - 4, y + h - 2)
-            total_font = ("DejaVu Sans", 16, "bold")
+                c.create_text(x + w - 4, y + h - 2, text="?",
+                              font=font, anchor="se", fill="#8a7f68")
+            # Total-worth pills: bigger, gold text — the Alt+F
+            # headline numbers. Unstyled: 16pt, box sized to the
+            # text, (x, y) = text bottom anchor. Styled
+            # (font_size, box_height) — the inventory pill beside
+            # the gold counter: (x, y) = box CENTER, box exactly
+            # box_height tall (same height as the gold counter
+            # box), 1px border like the gold box, font sized to
+            # fit inside it.
+            total_font = ("Segoe UI", 16, "bold")
             for spec in totals:
                 x, y, text = spec[:3]
                 style = spec[3] if len(spec) > 3 else None
                 if style:
                     font_size, box_h = style
-                    self._pill(text, "#ffd75e",
-                               ("DejaVu Sans", font_size, "bold"),
-                               None, None, pad_x=8,
-                               fixed_height=round(box_h),
-                               center_x=x, center_y=y)
-                else:
-                    # Unstyled total: (x, y) is the text bottom
-                    # anchor, centred horizontally on x.
-                    win = self._pill(text, "#ffd75e", total_font,
-                                     None, None, border_width=2,
-                                     pad_x=10, center_x=x,
-                                     center_y=y)
-                    height = win.winfo_reqheight()
-                    win.geometry(f"+{win.winfo_x()}+"
-                                 f"{round(y + 4 - height)}")
-            print(f"[labels] {len(self._windows)} label windows shown")
+                    tid = c.create_text(
+                        x, y, text=text, anchor="center",
+                        font=("Segoe UI", font_size, "bold"),
+                        fill="#ffd75e")
+                    bbox = c.bbox(tid)
+                    if bbox:
+                        x0, _y0, x1, _y1 = bbox
+                        pill = c.create_rectangle(
+                            x0 - 8, y - box_h / 2, x1 + 8,
+                            y + box_h / 2,
+                            fill="#14100c", outline="#c8a24a",
+                            width=1)
+                        c.tag_lower(pill, tid)
+                    continue
+                tid = c.create_text(x, y, text=text, font=total_font,
+                                    anchor="s", fill="#ffd75e")
+                bbox = c.bbox(tid)
+                if bbox:
+                    x0, y0, x1, y1 = bbox
+                    pill = c.create_rectangle(
+                        x0 - 10, y0 - 4, x1 + 10, y1 + 4,
+                        fill="#14100c", outline="#c8a24a", width=2)
+                    c.tag_lower(pill, tid)
+            self.win.lift()
+            self.win.attributes("-topmost", True)
+            self.win.update_idletasks()
+            self._click_through()
+            print("[labels] label window shown "
+                  f"({self.win.winfo_width()}x"
+                  f"{self.win.winfo_height()} at "
+                  f"{self.win.winfo_x()},{self.win.winfo_y()}, "
+                  f"canvas {c.winfo_width()}x{c.winfo_height()}, "
+                  f"items={len(c.find_all())}, "
+                  f"viewable={self.win.winfo_viewable()})")
         except Exception as e:  # noqa: BLE001 - panel still works
             print(f"[labels] FAILED to draw labels: {e!r}")
 
     def hide(self):
-        for win in self._windows:
-            try:
-                win.destroy()
-            except Exception:  # noqa: BLE001 - already gone
-                pass
-        self._windows = []
+        if self.win is not None:
+            self.canvas.delete("all")
+            self.win.withdraw()
 
 
 class LootTracker:
@@ -991,21 +1177,23 @@ class Overlay:
         # unprompted — only loads them if a previous scan fetched them.
         threading.Thread(target=self._prewarm, daemon=True).start()
 
-        _log_display_session()
+        _set_dpi_awareness()
         self.root = tk.Tk()
         self.root.title("Exalt Eye")
         self.root.overrideredirect(True)          # borderless
-        _safe_attr(self.root, "-topmost", True)  # over borderless game
-        _safe_attr(self.root, "-alpha",
-                   float(cfg.get("opacity", 0.92)))
+        self.root.attributes("-topmost", True)    # over Windowed Fullscreen
+        try:
+            self.root.attributes("-alpha", float(cfg.get("opacity", 0.92)))
+        except tk.TclError:
+            pass
         self.root.configure(bg=self.BG)
         self.root.withdraw()  # start hidden; hotkeys show panels
 
         self.title_lbl = tk.Label(self.root, text="", bg=self.BG, fg=self.ACCENT,
-                                  font=("DejaVu Sans", 13, "bold"), anchor="w")
+                                  font=("Segoe UI", 13, "bold"), anchor="w")
         self.title_lbl.pack(fill="x", padx=12, pady=(10, 2))
         self.body = tk.Label(self.root, text="", bg=self.BG, fg=self.FG,
-                             font=("DejaVu Sans Mono", 11), justify="left", anchor="nw")
+                             font=("Consolas", 11), justify="left", anchor="nw")
         self.body.pack(fill="both", expand=True, padx=12, pady=4)
 
         self.action_row = tk.Frame(self.root, bg=self.BG)
@@ -1182,7 +1370,7 @@ class Overlay:
                 y = min(y, self.root.winfo_screenheight() - self.root.winfo_height() - 8)
                 self.root.geometry(f"+{max(x, 0)}+{max(y, 0)}")
             self.root.deiconify()
-            _safe_attr(self.root, "-topmost", True)
+            self.root.attributes("-topmost", True)
             self.root.update_idletasks()
             self._update_panel_bounds()
             if auto_hide:
@@ -1242,11 +1430,10 @@ class Overlay:
         self._busy = True
         try:
             # One user-triggered keystroke: the game's own copy-item shortcut.
-            hotkey_backend.send("ctrl+c")
-            time.sleep(0.2)  # let the game/Wine fill the clipboard
-            text = read_clipboard(self.root)
-        except Exception as e:  # noqa: BLE001 - shown as no item
-            print(f"[price-check] Ctrl+C/clipboard failed: {e!r}")
+            keyboard.send("ctrl+c")
+            time.sleep(0.15)  # let the game fill the clipboard
+            text = self.root.clipboard_get()
+        except tk.TclError:
             text = ""
         item = parse_item(text or "")
         if item is None:
@@ -1316,45 +1503,96 @@ class Overlay:
         self.show(item.display_name, "\n".join(lines))
         self._busy = False
 
-    # ---------------------------------------------------------- screen scan
-    def scan_screen(self):
-        """Ctrl+F: one screenshot, price names AND reward icons.
+    # ---------------------------------------------------------- smart scan
+    def smart_scan(self):
+        """Ctrl+F (Alt+F alias): one screenshot, auto-detect window.
 
-        Two passes on the same screenshot: OCR of printed item names
-        (trade window, tooltips, listings) + icon matching of the
-        reward grid (mechanic reward windows are bare icons —
-        names only on hover, which OCR can't see). Recognized
-        reward icons get price labels, best pick starred; panel lists
-        everything merged, most valuable first.
+        Probes the screenshot (stash-region slots + inventory
+        panel, see classify_smart_scan), then runs the stash+
+        inventory scan or the reward/printed scan. If the chosen
+        pass finds nothing, the other runs on the SAME screenshot
+        — still one capture per keypress (GGG overlay rules).
         """
-        if self._scanning:
+        if self._scanning or self._stash_scanning:
             return
         self._scanning = True
+        self._stash_scanning = True
         self.hide()  # don't OCR our own panel
         # Small delay so the panel is gone before the screenshot; the
         # "Scanning…" panel only appears AFTER the capture (see worker).
         threading.Timer(0.15, lambda: threading.Thread(
-            target=self._scan_worker, daemon=True).start()).start()
+            target=self._smart_worker, daemon=True).start()).start()
 
-    def _scan_worker(self):
+    # Back-compat names (old hotkey actions / tests).
+    def scan_screen(self):
+        return self.smart_scan()
+
+    def stash_scan(self):
+        return self.smart_scan()
+
+    def _smart_worker(self):
+        try:
+            try:
+                img = capture_screen()
+            except ScanUnavailable as e:
+                self.show("Smart scan unavailable", str(e),
+                          auto_hide=True)
+                return
+            try:
+                stash_slots = detect_slots(img)
+            except Exception as e:  # noqa: BLE001 - probe is best-effort
+                print(f"[smart] stash probe failed: {e!r}")
+                stash_slots = []
+            try:
+                inventory = bool(detect_inventory_slots(img))
+            except Exception as e:  # noqa: BLE001
+                print(f"[smart] inventory probe failed: {e!r}")
+                inventory = False
+            mode = classify_smart_scan(stash_slots, inventory,
+                                       img.width)
+            print(f"[smart] mode={mode} stash_slots={len(stash_slots)} "
+                  f"inventory={inventory}")
+            if mode == "stash":
+                if not self._stash_worker(img, stash_slots,
+                                          report_empty=False):
+                    print("[smart] stash pass empty, reward fallback")
+                    self._scan_worker(img)
+            else:
+                if not self._scan_worker(img, report_empty=False) \
+                        and len(stash_slots) >= 3:
+                    print("[smart] reward pass empty, stash fallback")
+                    self._stash_worker(img, stash_slots)
+        except Exception as e:  # noqa: BLE001 - panel must never hang
+            self.show("Smart scan error",
+                      f"Something went wrong: {e}\n"
+                      "Try again; if it repeats, restart the overlay.",
+                      auto_hide=True)
+        finally:
+            self._scanning = False
+            self._stash_scanning = False
+
+    def _scan_worker(self, img=None, report_empty=True):
+        """Reward/printed pass. Returns True if anything priced."""
         # Whole body guarded: any failure shows in the panel instead of
         # leaving it stuck on "Scanning…" (thread death = silent hang).
         _t_start = time.monotonic()
         _t = {}
         try:
-            try:
-                img = capture_screen()
-                _t["capture"] = time.monotonic() - _t_start
-            except ScanUnavailable as e:
-                self.show("Screen scan unavailable", str(e), auto_hide=True)
-                return
+            if img is None:
+                try:
+                    img = capture_screen()
+                except ScanUnavailable as e:
+                    self.show("Screen scan unavailable", str(e),
+                              auto_hide=True)
+                    return False
+            _t["capture"] = time.monotonic() - _t_start
             self._progress("Screen scan", "Scanning… (fetching prices)")
             try:
                 ninja = self.ninja.prices()
                 _t["prices"] = time.monotonic() - _t_start - _t["capture"]
             except TradeUnavailable as e:
                 self.show("Screen scan", f"poe.ninja unavailable: {e}", auto_hide=True)
-                return
+                return False
             # Pass 1 (OCR printed names) and pass 2 (reward-grid icon
             # matching) run in parallel on the same screenshot. A
             # failure in either doesn't kill the other.
@@ -1456,21 +1694,21 @@ class Overlay:
                 ocr_matches,
                 icon_result["matches"] if icon_result else [])
             if not matches:
+                if not report_empty:
+                    return False  # smart-scan fallback will run
                 if ocr_error and icon_error:
                     self.show("Screen scan unavailable",
                               f"{ocr_error}\n\n{icon_error}", auto_hide=True)
-                    return
+                    return False
                 body = ("Nothing priced found on screen.\n\n"
-                        "Ctrl+F prices printed item names (trade "
-                        "window, tooltips) and reward-window icons "
-                        "(any mechanic reward window). Gear "
-                        "rewards aren't icon-priced — hover + Ctrl+E "
-                        "for those.")
+                        "Ctrl+F auto-detects stash / reward / printed "
+                        "windows. Gear rewards aren't icon-priced — "
+                        "hover + Ctrl+E for those.")
                 pill = [(img.width // 2, img.height - 40,
                          "Nothing priced found")]
                 self._show_scan_results([], [], pill,
                                         "Screen scan", body)
-                return
+                return False
             lines = []
             best = matches[0]
             if best["unit_value"] is not None and best["total"] > 0:
@@ -1526,40 +1764,28 @@ class Overlay:
                 totals = [(img.width // 2, img.height - 40, text)]
             self._show_scan_results(specs, unrec, totals,
                                     "Screen scan", "\n".join(lines))
+            return True
         except Exception as e:  # noqa: BLE001 - panel must never hang
             self.show("Screen scan error",
                       f"Something went wrong: {e}\n"
                       "Try again; if it repeats, restart the overlay.",
                       auto_hide=True)
-        finally:
-            self._scanning = False
+            return False
 
-    # ---------------------------------------------------------- stash scan
-    def stash_scan(self):
-        """Alt+F: one screenshot, icon-match occupied stash slots.
-
-        Works on any special tab (Currency, Expedition, Abyss, ...):
-        occupied slots are detected generically in the stash panel and
-        each icon is matched against the poe.ninja icon database.
-        Manual "stash_grid" in config.json overrides detection with a
-        uniform grid (regular tabs). See stash_scan.py limitations.
-        """
-        if self._stash_scanning:
-            return
-        self._stash_scanning = True
-        self.hide()
-        threading.Timer(0.15, lambda: threading.Thread(
-            target=self._stash_worker, daemon=True).start()).start()
-
-    def _stash_worker(self):
+    # ---------------------------------------------------------- stash pass
+    def _stash_worker(self, img=None, stash_slots=None,
+                      report_empty=True):
+        """Stash+inventory pass. Returns True if anything priced."""
         # Whole body guarded: any failure shows in the panel instead of
         # leaving it stuck on "Scanning stash icons…" forever.
         try:
-            try:
-                img = capture_screen()
-            except ScanUnavailable as e:
-                self.show("Stash scan unavailable", str(e), auto_hide=True)
-                return
+            if img is None:
+                try:
+                    img = capture_screen()
+                except ScanUnavailable as e:
+                    self.show("Stash scan unavailable", str(e),
+                              auto_hide=True)
+                    return False
             # Debug screenshot for calibration help: cropped JPEG in a
             # background thread. (Full-res PNG save took ~1.8s and ran
             # before the panel even updated.)
@@ -1576,9 +1802,29 @@ class Overlay:
                 self._ensure_templates("Stash scan")
             except (TradeUnavailable, StashScanUnavailable) as e:
                 self.show("Stash scan unavailable", str(e), auto_hide=True)
-                return
+                return False
             names, matrix, coarse, metas = self._templates
             grid = grid_from_config(self.cfg)
+            # Unique Collection cards print owned names in header
+            # bands ("COAT OF RED", unowned "???") that icon
+            # matching cannot see (image-30eddcfb). OCR the stash
+            # panel crop in parallel with the icon passes on the
+            # SAME screenshot; best-effort, join-capped so a slow
+            # OCR never delays stash labels.
+            printed_state = {"matches": []}
+            def run_printed():
+                try:
+                    printed_state["matches"] = \
+                        unique_collection_matches(img, ninja.categories)
+                    if printed_state["matches"]:
+                        print("[unique-tab] printed: " + ", ".join(
+                            m["name"]
+                            for m in printed_state["matches"]))
+                except Exception as e:  # noqa: BLE001 - icon pass lives
+                    print(f"[unique-tab] printed-name OCR failed: {e!r}")
+            printed_thread = threading.Thread(target=run_printed,
+                                              daemon=True)
+            printed_thread.start()
 
             def stage(text):
                 self._progress("Stash scan", text)
@@ -1590,7 +1836,8 @@ class Overlay:
                                        progress=stage,
                                        template_meta=metas),
                             "manual grid")
-                slots = detect_slots(img)
+                slots = stash_slots if stash_slots is not None \
+                    else detect_slots(img)
                 result = scan_slots(img, slots, names, matrix,
                                     ninja.lookup, coarse=coarse,
                                     progress=stage,
@@ -1616,17 +1863,32 @@ class Overlay:
                     inv_future = pool.submit(scan_inventory_part)
                     result, mode = stash_future.result()
                     inv_result = inv_future.result()
+                # Wait for printed-name OCR only when the icon
+                # result is sparse/tiny (Unique Collection tab:
+                # card art matches ~nothing, total <0.01 ex). A
+                # rich normal tab must not pay OCR latency.
+                rich = bool(result and len(result.get("matches", [])) >= 3
+                            and result.get("total_value", 0) > 0.05)
+                printed_thread.join(timeout=0 if rich else 2.5)
+                if printed_thread.is_alive():
+                    print("[unique-tab] printed-name OCR slow, "
+                          "skipping this scan")
+                else:
+                    result = merge_printed_unique_matches(
+                        result, printed_state["matches"])
                 if result is None and inv_result is None:
+                    if not report_empty:
+                        return False  # smart-scan fallback will run
                     self.show("Stash scan",
                               "No occupied stash slots detected.\n\n"
-                              "Open your stash (any tab) and press the "
-                              "hotkey again. If it still finds nothing, "
+                              "Open your stash (any tab) and press "
+                              "Ctrl+F again. If it still finds nothing, "
                               "send stash_debug.jpg (saved next to the "
                               "app) for calibration.", auto_hide=True)
-                    return
+                    return False
             except StashScanUnavailable as e:
                 self.show("Stash scan unavailable", str(e), auto_hide=True)
-                return
+                return False
 
             def section(title, res, top_n):
                 out = [f"— {title} —"]
@@ -1686,13 +1948,14 @@ class Overlay:
                 img.size, ninja.rates)
             self._show_scan_results(specs, unrec, totals,
                                     "Stash scan", "\n".join(lines))
+            return bool((result and result["matches"])
+                        or (inv_result and inv_result["matches"]))
         except Exception as e:  # noqa: BLE001 - panel must never hang
             self.show("Stash scan error",
                       f"Something went wrong: {e}\n"
                       "Try again; if it repeats, restart the overlay.",
                       auto_hide=True)
-        finally:
-            self._stash_scanning = False
+            return False
 
     # --------------------------------------------------------------- panels
     def _category_panel(self, title: str, categories: list[str], top_n: int = 18):
@@ -1826,8 +2089,8 @@ class Overlay:
     def _action_handlers(self):
         return {
             "hotkey_price_check": self.price_check,
-            "hotkey_scan": self.scan_screen,
-            "hotkey_stash_scan": self.stash_scan,
+            "hotkey_scan": self.smart_scan,
+            "hotkey_stash_scan": self.smart_scan,  # alias, same scan
             "hotkey_exchange": self.exchange_panel,
             "hotkey_currency": self.currency_panel,
             "hotkey_expedition": self.expedition_panel,
@@ -1844,11 +2107,11 @@ class Overlay:
     def _register_hotkeys(self):
         """(Re)register all global hotkeys from self.hotkeys.
 
-        A combo pynput rejects is reported and
+        A combo the keyboard library rejects is reported and
         skipped — one bad bind never stops the rest."""
         for handle in self._hotkey_handles.values():
             try:
-                hotkey_backend.remove_hotkey(handle)
+                keyboard.remove_hotkey(handle)
             except Exception:  # noqa: BLE001 - already gone
                 pass
         self._hotkey_handles = {}
@@ -1861,7 +2124,7 @@ class Overlay:
             try:
                 # Guard: while the editor captures a combo, global
                 # hotkeys must not fire the old actions.
-                self._hotkey_handles[config_key] = hotkey_backend.add_hotkey(
+                self._hotkey_handles[config_key] = keyboard.add_hotkey(
                     combo, lambda fn=fn: self._capture_key is None
                     and self.root.after(0, fn))
             except Exception as e:  # noqa: BLE001 - report, keep going
@@ -1890,7 +2153,7 @@ class Overlay:
         Applies live and saves to config.json. Delete/Backspace
         while capturing unbinds; Esc cancels (except when rebinding
         Hide itself, where Esc assigns Esc). Duplicates are
-        rejected; known EE2/desktop clashes warn but still bind."""
+        rejected; known EE2/Windows clashes warn but still bind."""
         self._disarm_auto_hide()
         self.labels.hide()
         if self._settings_win is not None:
@@ -1905,11 +2168,11 @@ class Overlay:
         win = tk.Toplevel(self.root)
         self._settings_win = win
         win.title("Exalt Eye — Keybind settings")
-        _safe_attr(win, "-topmost", True)
+        win.attributes("-topmost", True)
         win.configure(bg=self.BG)
         win.resizable(False, False)
         tk.Label(win, text="Exalt Eye — Keybind settings", bg=self.BG,
-                 fg=self.ACCENT, font=("DejaVu Sans", 13, "bold"),
+                 fg=self.ACCENT, font=("Segoe UI", 13, "bold"),
                  anchor="w").pack(fill="x", padx=12, pady=(10, 2))
         tk.Label(win, text="Click an action, then press the new key "
                            "combination. Applies immediately and "
