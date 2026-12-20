@@ -34,7 +34,8 @@ import keyboard  # global hotkeys + sending Ctrl+C
 
 from item_parser import parse_item
 from price_sources import (NinjaClient, RateLimited, TradeClient,
-                           TradeUnavailable, format_price, price_age_text)
+                           TradeUnavailable, format_price, format_total_price,
+                           price_age_text)
 from screen_scan import ScanUnavailable, build_name_index, capture_screen, \
     match_lines, merge_ocr_matches, merge_printed_unique_matches, \
     ocr_image_line_boxes, ocr_left_panel_retry_lines, \
@@ -550,7 +551,7 @@ def total_pill_specs(entries, img_size, rates):
         label, result, (fx, fy) = entry[:3]
         placement = entry[3] if len(entry) > 3 else "below"
         total = result["total_value"] if result else 0.0
-        text = f"{label}: {format_price(total, rates)}"
+        text = f"{label}: {format_total_price(total, rates)}"
         style = None
         if placement == "gold":
             # Pill just right of the gold counter, below the grid,
@@ -1760,7 +1761,7 @@ class Overlay:
                 lines.append(f"…and {len(matches) - 25} more")
             total = sum(m["total"] for m in matches)
             lines.append("")
-            lines.append(f"Total on screen: {format_price(total, ninja.rates)}"
+            lines.append(f"Total on screen: {format_total_price(total, ninja.rates)}"
                          f"  •  {len(matches)} items")
             if icon_result and icon_result["unmatched_cells"]:
                 lines.append(f"{icon_result['unmatched_cells']} reward "
@@ -1905,8 +1906,17 @@ class Overlay:
                 # result is sparse/tiny (Unique Collection tab:
                 # card art matches ~nothing, total <0.01 ex). A
                 # rich normal tab must not pay OCR latency.
-                rich = bool(result and len(result.get("matches", [])) >= 3
-                            and result.get("total_value", 0) > 0.05)
+                # Unique-tab signature (Beira image-61e17a9c): few
+                # stash slots and/or a unique-flagged slot — the
+                # printed anchor must land, so wait for OCR even
+                # if the icon result looks "rich" by total.
+                _slots = result.get("slots", []) if result else []
+                rich = bool(result
+                            and len(result.get("matches", [])) >= 3
+                            and result.get("total_value", 0) > 0.05
+                            and len(_slots) > 12
+                            and not any(s.get("unique")
+                                        for s in _slots))
                 if not inventory_only:
                     printed_thread.join(timeout=0 if rich else 2.5)
                 if not inventory_only and printed_thread.is_alive():
@@ -1948,7 +1958,7 @@ class Overlay:
                 if not res["matches"]:
                     out.append("Slots found but no icons recognized.")
                 out.append(f"{title} total: "
-                           f"{format_price(res['total_value'], ninja.rates)}")
+                           f"{format_total_price(res['total_value'], ninja.rates)}")
                 out.append(f"{res['occupied_cells']} occupied slots, "
                            f"{res['unmatched_cells']} unrecognized "
                            f"(gear/rare icons aren't priced)")
@@ -1964,7 +1974,7 @@ class Overlay:
                         + (inv_result["total_value"] if inv_result else 0))
             lines.append("")
             lines.append(f"Combined total: "
-                         f"{format_price(combined, ninja.rates)} • {mode}")
+                         f"{format_total_price(combined, ninja.rates)} • {mode}")
             lines.append("Estimate only — Ctrl+E anything valuable to confirm.")
             # Labels + total-worth pills (stash bottom, inventory
             # bottom) by default; full panel only with
