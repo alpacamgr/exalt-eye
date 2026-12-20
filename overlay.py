@@ -34,7 +34,8 @@ from item_parser import parse_item
 from price_sources import (NinjaClient, RateLimited, TradeClient,
                            TradeUnavailable, format_price, price_age_text)
 from screen_scan import ScanUnavailable, build_name_index, capture_screen, \
-    match_lines, ocr_image_line_boxes, ocr_left_panel_retry_lines
+    match_lines, merge_ocr_matches, ocr_image_line_boxes, \
+    ocr_left_panel_retry_lines
 from stash_scan import (DEBUG_PATH, StashScanUnavailable,
                         _load_manifest, _manifest_fresh, detect_slots,
                         ensure_icons, grid_from_config,
@@ -589,11 +590,14 @@ def merge_scan_matches(ocr_matches, icon_matches):
     """Merge Ctrl+F's two passes into one value-sorted list.
 
     OCR name matches and icon matches can both see the same item
-    (e.g. a hovered reward: tooltip name + icon). Dedupe by name,
-    keeping the entry with the larger total (icon pass knows the
-    stack count; OCR knows printed xN). Unpriced icon matches
-    (unit_value None) are kept, sorted last. Pure — unit tested."""
-    merged: dict[str, dict] = {}
+    (e.g. a hovered reward: tooltip name + icon). Dedupe by name
+    across sources, keeping the entry with the larger total (icon
+    pass knows the stack count; OCR knows printed xN) — but NOT
+    within the OCR pass: identical items on separate printed rows
+    (Runeshape list) each keep their pill (video 4ca617...).
+    Unpriced icon matches (unit_value None) are kept, sorted last.
+    Pure — unit tested."""
+    merged: list[dict] = []
     for source, matches in (("name", ocr_matches),
                             ("icon", icon_matches)):
         for m in matches or []:
@@ -601,10 +605,22 @@ def merge_scan_matches(ocr_matches, icon_matches):
                      "unit_value": m["unit_value"],
                      "total": m["total"], "source": source,
                      "rect": m.get("rect")}
-            prev = merged.get(m["name"])
-            if prev is None or entry["total"] > prev["total"]:
-                merged[m["name"]] = entry
-    return sorted(merged.values(), key=lambda m: -m["total"])
+            for i, prev in enumerate(merged):
+                if prev["name"] != entry["name"]:
+                    continue
+                if prev["source"] == source == "name":
+                    # Same printed list: only the same row dedupes.
+                    ra, rb = prev.get("rect"), entry.get("rect")
+                    if ra and rb and abs(
+                            (ra[1] + ra[3] / 2)
+                            - (rb[1] + rb[3] / 2)) > max(24.0, ra[3], rb[3]):
+                        continue  # separate row, keep both
+                if entry["total"] > prev["total"]:
+                    merged[i] = entry
+                break
+            else:
+                merged.append(entry)
+    return sorted(merged, key=lambda m: -m["total"])
 
 
 def ocr_join_timeout(icon_match_count):
@@ -618,15 +634,32 @@ def ocr_join_timeout(icon_match_count):
     return 1.2 if icon_match_count >= 3 else None
 
 
-def should_ocr_retry(ocr_match_count, first_pass_seconds):
+def printed_panel_detected(matches, img_width):
+    """True if OCR matches look like a left-panel printed list
+    (Runeshape Combinations): >=2 priced rows starting in the left
+    ~32% with right-aligned text (rights within 200px — the panel
+    right-aligns reward names). A lone ground label on the left of
+    a map does not count, so map Ctrl+F pays no retry."""
+    rights = [m["rect"][0] + m["rect"][2] for m in matches or []
+              if m.get("rect") and m["rect"][0] < img_width * 0.32]
+    return len(rights) >= 2 and max(rights) - min(rights) <= 200
+
+
+def should_ocr_retry(ocr_match_count, first_pass_seconds,
+                     printed_panel=False):
     """Left-panel OCR retry gate (video ea91...: second Ctrl+F on
     the same Runeshape panel found nothing — full-screen OCR
-    intermittently drops the small row text). Retry only when the
-    first pass found no printed names AND was fast (Pierre's logs:
-    0.31-0.42s); a slow first pass means a struggling machine, don't
-    pile on. The retry itself is one bounded crop OCR running in
-    parallel with the icon pass."""
-    return ocr_match_count == 0 and (first_pass_seconds or 0) <= 2.5
+    intermittently drops the small row text). Retry when the first
+    pass found no printed names, or when it found a printed list
+    (video 4ca617...: many rows — a partial drop would leave a
+    non-skill row unpriced with no recovery, since the old gate
+    only fired on zero hits; retry results are merged per-row).
+    Only when the first pass was fast (Pierre's logs: 0.31-0.42s);
+    a slow first pass means a struggling machine, don't pile on.
+    The retry itself is one bounded crop OCR; the icon pass is
+    already cancelled by then, so it costs OCR time only."""
+    return (ocr_match_count == 0 or printed_panel) \
+        and (first_pass_seconds or 0) <= 2.5
 
 
 def use_icon_result(ocr_match_count, icon_match_count):
@@ -1487,24 +1520,36 @@ class Overlay:
                             build_name_index(ninja.categories))
                     ocr_state["matches"] = match_lines(
                         ocr_lines, self._name_index[1])
-                    if should_ocr_retry(len(ocr_state["matches"]),
-                                        first_seconds):
+                    if ocr_state["matches"]:
+                        # Printed names found: cancel remaining icon
+                        # geometries NOW, before any retry OCR, so
+                        # the retry never extends the icon pass.
+                        ocr_hits.set()
+                    if should_ocr_retry(
+                            len(ocr_state["matches"]), first_seconds,
+                            printed_panel_detected(
+                                ocr_state["matches"], img.width)):
                         # Full-screen OCR intermittently drops small
                         # printed rows (Runeshape Divine Orb, video
-                        # ea91...): one bounded retry on the
-                        # upscaled/thresholded left-panel crop.
+                        # ea91...; partial drops in many-row panels,
+                        # video 4ca617...): one bounded retry on the
+                        # upscaled/thresholded left-panel crop,
+                        # merged per-row with the first pass so a
+                        # row either pass read gets its pill.
                         _rt0 = time.monotonic()
                         try:
                             retry_lines = ocr_left_panel_retry_lines(img)
-                            ocr_state["matches"] = match_lines(
-                                retry_lines, self._name_index[1])
+                            ocr_state["matches"] = merge_ocr_matches(
+                                ocr_state["matches"],
+                                match_lines(retry_lines,
+                                            self._name_index[1]))
                             print(f"[ocr] left-panel retry: "
                                   f"{len(ocr_state['matches'])} printed "
                                   f"hits in "
                                   f"{time.monotonic() - _rt0:.2f}s")
                         except Exception as e:  # noqa: BLE001
                             # Retry is best-effort; first-pass result
-                            # (no hits) and the icon pass still stand.
+                            # and the icon pass still stand.
                             print(f"[ocr] left-panel retry failed: {e!r}")
                     ocr_state["seconds"] = time.monotonic() - _ot0
                     if ocr_state["matches"]:

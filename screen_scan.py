@@ -178,16 +178,54 @@ def group_ocr_boxes(boxes: list[tuple]) -> list[tuple]:
     return sorted(out,key=lambda b:(b[2],b[1]))
 
 
+def _same_printed_row(a: dict, b: dict) -> bool:
+    """True if two same-name matches are the SAME printed row seen
+    twice (tile overlap / OCR retry), not two separate rows.
+
+    Separate rows of a printed list (Runeshape Combinations, video
+    4ca617... 2026-12-20) can legitimately repeat an item — each
+    row needs its own pill, so dedupe must be per-row, not per-name:
+    row pitch is ~108px at 1440p, duplicate sightings land within a
+    few px. No rect (plain-string lines) keeps the old per-name
+    dedupe."""
+    ra, rb = a.get("rect"), b.get("rect")
+    if not ra or not rb:
+        return True
+    cy_a, cy_b = ra[1] + ra[3] / 2, rb[1] + rb[3] / 2
+    cx_a, cx_b = ra[0] + ra[2] / 2, rb[0] + rb[2] / 2
+    return (abs(cy_a - cy_b) <= max(24.0, ra[3], rb[3])
+            and abs(cx_a - cx_b) <= 160.0)
+
+
+def merge_ocr_matches(first: list, second: list) -> list[dict]:
+    """Merge two OCR passes' matches (full-screen + left-panel
+    retry): union by printed row, so a row dropped by one pass is
+    recovered by the other and a row seen by both stays one pill
+    (larger count wins). Sorted by total descending."""
+    merged: list[dict] = []
+    for m in list(first or []) + list(second or []):
+        for i, prev in enumerate(merged):
+            if prev["name"] == m["name"] and _same_printed_row(prev, m):
+                if m["count"] > prev["count"]:
+                    merged[i] = m
+                break
+        else:
+            merged.append(m)
+    return sorted(merged, key=lambda r: -r["total"])
+
+
 def match_lines(lines: list, name_index: dict,
                 threshold: float = 0.82) -> list[dict]:
     """Match OCR lines against known item names.
 
-    Returns [{name, count, unit_value, total}] sorted by total value
-    descending, deduplicated by item (largest count seen wins).
+    Returns [{name, count, unit_value, total, rect}] sorted by total
+    value descending, deduplicated per printed row (largest count
+    seen wins) — identical items on separate rows each keep a match
+    so every printed row gets its pill.
     """
     norm_names, by_first_word = _normalized_name_index(name_index)
 
-    found: dict[str, dict] = {}
+    found: list[dict] = []
     for entry in lines:
         # entries may be plain strings or (text,x,y,w,h) line boxes
         raw, rect = (entry[0], tuple(entry[1:5])) if isinstance(
@@ -239,12 +277,17 @@ def match_lines(lines: list, name_index: dict,
             continue
 
         name, value = hit
-        prev = found.get(name)
-        if prev is None or count > prev["count"]:
-            found[name] = {"name": name, "count": count,
-                           "unit_value": value, "total": value * count,
-                           "rect": rect}
-    return sorted(found.values(), key=lambda r: -r["total"])
+        entry = {"name": name, "count": count,
+                 "unit_value": value, "total": value * count,
+                 "rect": rect}
+        for i, prev in enumerate(found):
+            if prev["name"] == name and _same_printed_row(prev, entry):
+                if count > prev["count"]:
+                    found[i] = entry
+                break
+        else:
+            found.append(entry)
+    return sorted(found, key=lambda r: -r["total"])
 
 
 # --------------------------------------------------------------------------
