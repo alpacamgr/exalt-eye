@@ -796,16 +796,18 @@ UNIQUE_CROP_TOP_H = 0.105       # below the tab-name row
 UNIQUE_CROP_BOTTOM_H = 0.70     # above page count / search box
 UNIQUE_CARD_HALF_W_H = 0.074    # half card width (name is centred)
 UNIQUE_COLUMN_BOUNDS_H = (0.19, 0.35)  # gaps between card columns
-# Pierre (2026-12-20): the pill always sits in the TOP-RIGHT
-# corner INSIDE the unique card rectangle. Card top is ~0.022h
-# above the header-name glyph centre (header band 0.358-0.389h,
-# glyph centre ~0.380h on image-30eddcfb). The drawn pill is
+# Pierre (2026-12-20, clarified image-f41ebb88): the pill sits
+# TOP-RIGHT inside the card but UNDER the name header, on the
+# dark card area — never over the name, never mid-card. Header
+# glyph centre to pill top is ~0.020h (Coat of Red header
+# centre y~314/802, dark area starts y~325, pill top ~330).
+# The drawn pill is
 # ~28px tall (11pt bold, fixed font in both builds) with its
 # right edge at label-spec x + 4 and bottom at spec y + 1, and
 # label_specs puts the spec at rect bottom-right minus 2 — so
 # the anchor rect below is back-solved from the desired pill
 # rect (inset from the card's top/right edges), not the card.
-UNIQUE_CARD_TOP_ABOVE_CY_H = 0.022
+UNIQUE_PILL_TOP_BELOW_CY_H = 0.020
 UNIQUE_PILL_INSET_PX_1440 = 8.0
 UNIQUE_PILL_HEIGHT_PX = 28.0
 UNIQUE_OCR_TIMEOUT_SECONDS = 4.0
@@ -935,11 +937,12 @@ def unique_collection_matches(img, categories, ocr_fn=None) -> list[dict]:
             continue
         cx, cy = x + w / 2, y + hh / 2
         card_right = cx + UNIQUE_CARD_HALF_W_H * h
-        card_top = cy - UNIQUE_CARD_TOP_ABOVE_CY_H * h
         inset = UNIQUE_PILL_INSET_PX_1440 * (h / 1440)
-        # Desired drawn pill: top-right corner inside the card.
+        # Desired drawn pill: top-right inside the card, UNDER
+        # the name header on the dark area (image-f41ebb88).
         pill_right = card_right - inset
-        pill_bottom = card_top + inset + UNIQUE_PILL_HEIGHT_PX
+        pill_bottom = (cy + UNIQUE_PILL_TOP_BELOW_CY_H * h
+                       + inset + UNIQUE_PILL_HEIGHT_PX)
         # label_specs spec = rect bottom-right - 2; drawn pill
         # right = spec x + 4, bottom = spec y + 1 (both builds).
         rect_right = pill_right - 2
@@ -954,18 +957,26 @@ def unique_collection_matches(img, categories, ocr_fn=None) -> list[dict]:
 def merge_printed_unique_matches(result, printed):
     """Fold printed Unique Collection matches into a stash-scan
     result (or create one when icon detection found no slots).
-    A name the icon pass already priced in the stash keeps its
-    icon pill only — no double pill / double total. Pure."""
+    A name the icon pass already priced keeps one pill/total,
+    but its rect is replaced by the printed anchor. Pure."""
     if not printed:
         return result
     if result is None:
         result = {"matches": [], "slots": [],
                   "unrecognized_rects": [], "occupied_cells": 0,
                   "unmatched_cells": 0, "total_value": 0.0}
-    icon_names = {str(s.get("name", "")).lower()
-                  for s in result.get("slots", [])}
+    # Icon pass may have matched the card's centre art (Beira's
+    # Anguish, image-61e17a9c: pill mid-card). The printed-name
+    # anchor (top-right under header) always wins the rect; the
+    # icon slot keeps its count/total, no double pill/total.
+    icon_slots: dict[str, list] = {}
+    for slot in result.get("slots", []):
+        icon_slots.setdefault(
+            str(slot.get("name", "")).lower(), []).append(slot)
     for m in printed:
-        if m["name"].lower() in icon_names:
+        twins = icon_slots.get(m["name"].lower())
+        if twins:
+            twins.pop(0)["rect"] = m["rect"]
             continue
         result.setdefault("slots", []).append(
             {"name": m["name"], "count": 1,

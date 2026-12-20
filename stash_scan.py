@@ -3282,8 +3282,9 @@ def _needs_count(name: str, unique: bool = False) -> bool:
     digit/OCR count passes on them only wastes seconds (reward
     windows full of unique gear ran 4 OCR sheets + per-slot
     fallback for counts that were then forced to 1)."""
+    # Regular precursor tablets stack (Abyss Tablet x10 in
+    # Pierre's inventory, image-6ff3cd49); unique tablets don't.
     return not (unique or name.startswith("Uncut ")
-                or name.endswith(" Tablet")
                 or name in _UNIQUE_TABLETS)
 
 
@@ -4251,6 +4252,64 @@ def scan_stash(img, grid: dict, names: list[str], matrix,
 # origin/pitch search scored by navy inside cells vs on grid lines,
 # and fall back to generic detection if the panel isn't there.
 
+
+def _inventory_origin_offset(img, x0, y0, pitch, scale):
+    """Grid-line alignment offset (dx, dy) for the fixed anchor.
+
+    Pierre image-6ff3cd49 (2026-12-20): Armourer's Scrap x20 /
+    Abyss Tablet x10 in inventory got no pill — the fixed anchor
+    sat ~5px off the true grid, dark icons scored 0.50-0.63
+    direct and refine missed them; at the true origin scrap
+    scores 0.88. Navy-content origin search drifts toward the
+    occupied cluster, but grid LINES are panel-fixed: score each
+    offset by capped-brightness profile peaks on the 12 vertical
+    + 6 horizontal grid lines vs 7px either side. Only a
+    confident peak (score > 20; Pierre's shots 32-35, synthetic
+    no-line panel 11) moves the anchor, +-14px at 1440p max.
+    """
+    try:
+        np = _require_numpy()
+        width, height = img.size
+        cap = 80.0
+        gray = np.minimum(
+            np.asarray(img.convert("L")).astype(np.float32), cap)
+        margin = int(round(30 * scale))
+        reach = int(round(14 * scale))
+        side = max(2, int(round(7 * scale)))
+        gx, gy = int(round(x0)), int(round(y0))
+        col = gray[max(0, gy - reach):gy + int(5 * pitch) + reach,
+                   gx - margin:width].mean(axis=0)
+        row = gray[gy - margin:gy + int(5 * pitch) + margin,
+                   max(0, gx - reach):gx + int(12 * pitch) + reach
+                   ].mean(axis=1)
+
+        def prof(profile, count, off):
+            idx = [int(round(margin + i * pitch + off))
+                   for i in range(count)]
+            if idx[0] < 0 or idx[-1] >= len(profile):
+                return None
+            return float(profile[idx].mean())
+
+        best = (0.0, 0, 0)
+        for dy in range(-reach, reach + 1):
+            ry = prof(row, 6, dy)
+            if ry is None:
+                continue
+            ry -= 0.5 * (prof(row, 6, dy - side)
+                         + prof(row, 6, dy + side))
+            for dx in range(-reach, reach + 1):
+                cx = prof(col, 12, dx)
+                if cx is None:
+                    continue
+                cx -= 0.5 * (prof(col, 12, dx - side)
+                             + prof(col, 12, dx + side))
+                if cx + ry > best[0]:
+                    best = (cx + ry, dx, dy)
+        return best[1], best[2], best[0]
+    except Exception:  # noqa: BLE001 - anchor fallback always works
+        return 0, 0, 0.0
+
+
 def detect_inventory_slots(img) -> list[tuple[int, int, int, int]]:
     """Exact 12x5 inventory cell rects, or [] if panel not found."""
     width, height = img.size
@@ -4278,11 +4337,19 @@ def detect_inventory_slots(img) -> list[tuple[int, int, int, int]]:
                           y0 + (r + 1) * pitch - inset)
                  for r in range(5) for c in range(12))
     frac = inside / ((pitch - 2 * inset) ** 2 * 60)
-    best = (frac, x0, y0, pitch, frac)
-    if best is None or best[4] < 0.03:
-        return []  # no navy cells: inventory panel not open
-    _score, x0, y0, pitch, _frac = best
-    return [(int(x0 + c * pitch), int(y0 + r * pitch),
+    dx, dy, line_score = _inventory_origin_offset(
+        img, x0, y0, pitch, scale)
+    # Panel presence: navy cells OR confident grid lines. Sparse
+    # inventories (10 dark stacks, image-6ff3cd49) measure navy
+    # frac 0.015-0.022 and fell to generic detection, which
+    # missed the scrap/tablet row; grid lines score 32-35 there.
+    if frac < 0.03 and line_score <= 20.0:
+        return []  # inventory panel not open
+    if line_score <= 20.0:
+        dx = dy = 0  # unconfident alignment: trust the anchor
+    if dx or dy:
+        print(f"[stash] inventory grid aligned offset ({dx},{dy})")
+    return [(int(x0 + dx + c * pitch), int(y0 + dy + r * pitch),
              int(pitch), int(pitch))
             for r in range(5) for c in range(12)]
 
