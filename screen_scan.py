@@ -796,6 +796,18 @@ UNIQUE_CROP_TOP_H = 0.105       # below the tab-name row
 UNIQUE_CROP_BOTTOM_H = 0.70     # above page count / search box
 UNIQUE_CARD_HALF_W_H = 0.074    # half card width (name is centred)
 UNIQUE_COLUMN_BOUNDS_H = (0.19, 0.35)  # gaps between card columns
+# Pierre (2026-12-20): the pill always sits in the TOP-RIGHT
+# corner INSIDE the unique card rectangle. Card top is ~0.022h
+# above the header-name glyph centre (header band 0.358-0.389h,
+# glyph centre ~0.380h on image-30eddcfb). The drawn pill is
+# ~28px tall (11pt bold, fixed font in both builds) with its
+# right edge at label-spec x + 4 and bottom at spec y + 1, and
+# label_specs puts the spec at rect bottom-right minus 2 — so
+# the anchor rect below is back-solved from the desired pill
+# rect (inset from the card's top/right edges), not the card.
+UNIQUE_CARD_TOP_ABOVE_CY_H = 0.022
+UNIQUE_PILL_INSET_PX_1440 = 8.0
+UNIQUE_PILL_HEIGHT_PX = 28.0
 UNIQUE_OCR_TIMEOUT_SECONDS = 4.0
 
 
@@ -875,9 +887,9 @@ def unique_collection_matches(img, categories, ocr_fn=None) -> list[dict]:
     matches [{name, count=1, unit_value, total, rect, source}].
 
     rect is the pill anchor rect for label_specs (bottom-right
-    pinned): right edge at the estimated card right edge (name is
-    centred on the card), bottom just below the header band so
-    the pill sits on the card art's top-right, not over the name.
+    pinned), back-solved so the drawn pill always lands in the
+    top-right corner inside the estimated card rectangle
+    (name is centred on the card), inset from both edges.
     Unowned "???" cards produce no match. Word boxes are grouped
     per card column so two owned cards on one row never merge
     into one line (which would lose the second pill).
@@ -923,13 +935,19 @@ def unique_collection_matches(img, categories, ocr_fn=None) -> list[dict]:
             continue
         cx, cy = x + w / 2, y + hh / 2
         card_right = cx + UNIQUE_CARD_HALF_W_H * h
-        # Header band bottom ~0.016h below the glyph centre; pill
-        # anchor (its bottom) a pill-height below that, on the art.
-        pill_bottom = cy + 0.016 * h + 36 * (h / 1440)
+        card_top = cy - UNIQUE_CARD_TOP_ABOVE_CY_H * h
+        inset = UNIQUE_PILL_INSET_PX_1440 * (h / 1440)
+        # Desired drawn pill: top-right corner inside the card.
+        pill_right = card_right - inset
+        pill_bottom = card_top + inset + UNIQUE_PILL_HEIGHT_PX
+        # label_specs spec = rect bottom-right - 2; drawn pill
+        # right = spec x + 4, bottom = spec y + 1 (both builds).
+        rect_right = pill_right - 2
+        rect_bottom = pill_bottom + 1
         out.append({**m, "count": 1, "total": m["unit_value"],
                     "source": "printed-unique",
-                    "rect": (x, y, max(1.0, card_right - x),
-                             max(1.0, pill_bottom - y))})
+                    "rect": (x, y, max(1.0, rect_right - x),
+                             max(1.0, rect_bottom - y))})
     return sorted(out, key=lambda m: -m["total"])
 
 
