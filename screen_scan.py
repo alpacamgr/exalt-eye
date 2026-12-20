@@ -227,7 +227,11 @@ def _same_printed_row(a: dict, b: dict) -> bool:
         return True
     cy_a, cy_b = ra[1] + ra[3] / 2, rb[1] + rb[3] / 2
     cx_a, cx_b = ra[0] + ra[2] / 2, rb[0] + rb[2] / 2
-    return (abs(cy_a - cy_b) <= max(24.0, ra[3], rb[3])
+    # Compact printed rows pitch ~50px at 1440p (video82 lower
+    # Runeshape rows); duplicate sightings land within a few px.
+    # The old max(24,h) bar merged separate compact rows when the
+    # OCR rect was tall, dropping a pill.
+    return (abs(cy_a - cy_b) <= max(16.0, 0.5 * min(ra[3], rb[3]))
             and abs(cx_a - cx_b) <= 160.0)
 
 
