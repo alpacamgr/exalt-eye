@@ -102,7 +102,7 @@ UNIQUE_MULTI_MATCH_MARGIN = 0.14
 # with margin only 0.17, so it stays rejected.
 UNIQUE_FLASK_MATCH_THRESHOLD = 0.50
 UNIQUE_FLASK_MATCH_MARGIN = 0.28
-MANIFEST_VERSION = 4    # v4: ALL unique categories' icons
+MANIFEST_VERSION = 5    # v5: Forgemarks (league resources) icons
 # Offset-refined matches (searching nearby positions for a better
 # alignment) can overfit — cut skill gems matched runes at 0.73-0.78
 # this way — so refined matches must clear a higher bar.
@@ -171,7 +171,7 @@ def _manifest_fresh(manifest: dict | None, league: str) -> bool:
     if not manifest or manifest.get("league") != league:
         return False
     if manifest.get("version", 1) < MANIFEST_VERSION:
-        return False  # v4 adds all unique icons; re-fetch list once
+        return False  # new version adds categories; re-fetch list once
     if time.time() - manifest.get("fetched_at", 0) > ICON_TTL_SECONDS:
         return False
     items = manifest.get("items", {})
@@ -3104,7 +3104,7 @@ def _refine_unmatched(img, rects, names, matrix, coarse, taken,
               if cats.get(names[i], set()) & {
                   "Ritual", "Essences", "Currency", "Fragments",
                   "Breach", "Delirium", "Verisium", "Abyss",
-                  "Expedition", "PrecursorTablets"}]
+                  "Expedition", "PrecursorTablets", "Forgemarks"}]
     center_vecs = _coarse_box_vectors(img, rects)
     center_scores = center_vecs @ coarse[allowed_idx].T
     shortlists = []
@@ -3253,7 +3253,8 @@ def _refine_unmatched(img, rects, names, matrix, coarse, taken,
                         or hit[0].endswith(" Tablet")
                         or hit[0] in _UNIQUE_TABLETS
                         or "Currency" in cats_by_name.get(hit[0], ())
-                        or "Ritual" in cats_by_name.get(hit[0], ())):
+                        or "Ritual" in cats_by_name.get(hit[0], ())
+                        or "Forgemarks" in cats_by_name.get(hit[0], ())):
                     hit = None
             if hit and (best is None or hit[1] > best[2][1]):
                 best = (rect, cell, hit)
