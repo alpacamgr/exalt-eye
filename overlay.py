@@ -1,0 +1,2037 @@
+"""Exalt Eye — PoE2 price overlay: price check + currency/expedition/ritual/abyss/
+breach panels + session loot tracker + one-shot screen scan, in one
+always-on-top window.
+
+How it works:
+- Price check: you press ONE hotkey while hovering an item. The app sends
+  Ctrl+C (the game's own copy-item shortcut), reads the clipboard text,
+  and prices it via poe.ninja + the official trade API.
+- Screen scan (Ctrl+F): ONE screenshot, two passes on it — OCR of
+  visible item NAMES (trade window, tooltips, listings) plus icon
+  matching of the reward-window grid (mechanic reward windows show bare icons, names only on hover), with a price label
+  drawn on each recognized reward icon, best pick starred.
+  Alt+F/Ctrl+F are labels-only by default (total pills on Alt+F);
+  "show_scan_panel": true in config.json restores the full panel.
+  No constant screenshots, no memory reading.
+
+Run:  python overlay.py        (see README.md)
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+import time
+import tkinter as tk
+import webbrowser
+from pathlib import Path
+
+import keyboard  # global hotkeys + sending Ctrl+C
+
+from item_parser import parse_item
+from price_sources import (NinjaClient, RateLimited, TradeClient,
+                           TradeUnavailable, format_price, price_age_text)
+from screen_scan import ScanUnavailable, build_name_index, capture_screen, \
+    match_lines, ocr_image
+from stash_scan import (DEBUG_PATH, StashScanUnavailable,
+                        _load_manifest, _manifest_fresh, detect_slots,
+                        ensure_icons, grid_from_config,
+                        load_templates_with_meta, prewarm_uniques,
+                        scan_inventory, scan_reward_window, scan_slots,
+                        scan_stash)
+
+APP_DIR = Path(__file__).parent
+CONFIG_PATH = APP_DIR / "config.json"
+LOOT_PATH = APP_DIR / "loot_session.json"
+
+DEFAULT_CONFIG = {
+    "league": "Conquerors of Wraeclast",
+    "hotkey_price_check": "ctrl+e",
+    "hotkey_scan": "ctrl+f",
+    "hotkey_stash_scan": "alt+f",
+    "hotkey_currency": "f6",
+    "hotkey_expedition": "f7",
+    "hotkey_ritual": "f8",
+    "hotkey_loot": "f11",
+    "hotkey_abyss": "f9",
+    "hotkey_breach": "f10",
+    # F4: free next to EE2's F5=/hideout, F9=/exit (F9 is Abyss
+    # here — Pierre rebound EE2). Change in config if it clashes.
+    "hotkey_exchange": "f4",
+    "hotkey_refresh_prices": "ctrl+shift+r",
+    "hotkey_loot_new_map": "shift+f11",
+    "hotkey_hide": "esc",
+    # F3: free next to EE2's F5=/hideout, F9=/exit and this app's
+    # F4/F6-F11 panels. Opens the keybind editor.
+    "hotkey_settings": "f3",
+    "poesessid": "",
+    "roll_fraction": 0.85,
+    # poe.ninja PoE2 data refreshes ~hourly upstream, HTTP cache
+    # ~5 min (ETag) — TTL capped at 300 in NinjaClient, an old
+    # config's 900 is treated as 300. Ctrl+Shift+R forces a
+    # revalidation (max once/min; 304s make it near-instant).
+    "ninja_ttl_seconds": 300,
+    "opacity": 0.92,
+    "stash_labels": True,       # price labels drawn on stash slots
+    "stash_labels_unrecognized": False,  # "?" on unrecognized slots
+    # Alt+F / Ctrl+F results are labels-only by default: price
+    # labels on the slots + a total-worth pill at the bottom of
+    # the stash and inventory panels (Alt+F), star on the best
+    # reward pick (Ctrl+F). Set true to also open the full panel
+    # window with the sorted item list + totals.
+    "show_scan_panel": False,
+    # Alt+F / Ctrl+F results: hide labels + panel on any mouse click
+    # (e.g. swapping stash tab). Click-only by default — results stay
+    # until a click (or Esc). A timeout is opt-in: it only applies
+    # when "label_timeout_enabled" is true, so an old config carrying
+    # the previously shipped "label_timeout_seconds": 10 does NOT
+    # bring the timer back. Click listening only — no screen polling
+    # (GGG overlay rules).
+    "hide_on_click": True,
+    "label_timeout_enabled": False,
+    "label_timeout_seconds": 0,  # used only if label_timeout_enabled
+}
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        try:
+            cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            pass
+    else:
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return cfg
+
+
+# --------------------------------------------------------------------------
+# Keybinds — every action rebindable (F3 settings panel or config.json)
+# --------------------------------------------------------------------------
+
+# (config key, label shown in the editor). Order = editor order.
+HOTKEY_ACTIONS = (
+    ("hotkey_price_check", "Price check (hover item)"),
+    ("hotkey_scan", "Screen / reward scan"),
+    ("hotkey_stash_scan", "Stash + inventory scan"),
+    ("hotkey_exchange", "Currency exchange helper"),
+    ("hotkey_currency", "Currency panel"),
+    ("hotkey_expedition", "Expedition panel"),
+    ("hotkey_ritual", "Ritual panel"),
+    ("hotkey_abyss", "Abyss panel"),
+    ("hotkey_breach", "Breach panel"),
+    ("hotkey_loot", "Loot session"),
+    ("hotkey_loot_new_map", "Loot: new map"),
+    ("hotkey_refresh_prices", "Refresh prices"),
+    ("hotkey_hide", "Hide panel / labels"),
+    ("hotkey_settings", "Keybind settings"),
+)
+HOTKEY_DEFAULTS = {k: DEFAULT_CONFIG[k] for k, _ in HOTKEY_ACTIONS}
+_MODIFIERS = ("ctrl", "alt", "shift", "win")
+_MOD_ALIASES = {"control": "ctrl", "ctl": "ctrl", "option": "alt",
+                "windows": "win", "super": "win", "meta": "win",
+                "cmd": "win", "command": "win"}
+_KEY_ALIASES = {"escape": "esc", "return": "enter", "del": "delete",
+                "ins": "insert", "pgup": "page up", "pgdn": "page down",
+                "pageup": "page up", "pagedown": "page down",
+                "spacebar": "space", "capslock": "caps lock",
+                "numlock": "num lock", "scrolllock": "scroll lock",
+                "printscreen": "print screen", "prtsc": "print screen"}
+_NAMED_KEYS = {
+    "esc", "space", "tab", "enter", "backspace", "delete", "insert",
+    "home", "end", "page up", "page down", "up", "down", "left",
+    "right", "caps lock", "num lock", "scroll lock", "print screen",
+    "pause", "menu",
+} | {f"f{i}" for i in range(1, 25)}
+
+
+def normalize_hotkey(value):
+    """Canonical combo string ('ctrl+shift+r') or '' if disabled.
+
+    None when invalid. Accepts any modifier order, aliases
+    (control/escape/win...), spaces and case. Empty string = the
+    action is intentionally unbound. Pure — unit tested."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lower()
+    if not text:
+        return ""
+    parts = [p.strip() for p in text.replace("-", "+").split("+")]
+    if any(not p for p in parts):
+        return None
+    mods, key = [], None
+    for part in parts:
+        part = _MOD_ALIASES.get(part, part)
+        part = _KEY_ALIASES.get(part, part)
+        if part in _MODIFIERS:
+            if part in mods:
+                return None
+            mods.append(part)
+        elif key is None:
+            key = part
+        else:
+            return None  # two non-modifier keys
+    if key is None:
+        return None  # modifiers only
+    if key not in _NAMED_KEYS and len(key) != 1:
+        return None
+    ordered = [m for m in _MODIFIERS if m in mods]
+    return "+".join(ordered + [key])
+
+
+def display_hotkey(combo: str) -> str:
+    """'ctrl+shift+r' -> 'Ctrl+Shift+R'; '' -> '(unbound)'."""
+    if not combo:
+        return "(unbound)"
+    names = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift",
+             "win": "Win", "esc": "Esc"}
+    return "+".join(names.get(p, p.upper() if len(p) == 1 else p.title())
+                    for p in combo.split("+"))
+
+
+def hotkey_warnings(combo: str, config_key: str = "") -> list:
+    """Known-conflict warnings for a normalized combo. Pure.
+
+    Warnings never block binding — the user's setup wins — they
+    just surface in the editor/console so clashes are a choice."""
+    warns = []
+    if not combo:
+        if config_key in ("hotkey_hide", "hotkey_settings"):
+            warns.append("Unbound: you can only reopen this via "
+                         "config.json + restart.")
+        return warns
+    if combo == "f5":
+        warns.append("F5 is Exiled Exchange 2's /hideout by default.")
+    if combo == "f9":
+        warns.append("F9 is Exiled Exchange 2's /exit by default "
+                     "(boots you to character selection) — rebind "
+                     "it in EE2's Chat tab or pick another key.")
+    if combo == "ctrl+d":
+        warns.append("Ctrl+D is Exiled Exchange 2's price check "
+                     "by default.")
+    if combo == "ctrl+c":
+        warns.append("Ctrl+C is the game's copy-item shortcut; "
+                     "binding it here will fight price check.")
+    if combo == "alt+f4":
+        warns.append("Alt+F4 closes the focused window.")
+    if combo.startswith("win+"):
+        warns.append("Win combos are often reserved by Windows.")
+    if combo == "esc" and config_key != "hotkey_hide":
+        warns.append("Esc also closes game windows/menus.")
+    if "+" not in combo and len(combo) == 1 and combo.isalnum():
+        warns.append("Plain letter/number keys fire while typing "
+                     "in chat — a modifier or F-key is safer.")
+    return warns
+
+
+def sanitize_hotkeys(cfg: dict):
+    """(hotkeys, problems) — validated binds for every action.
+
+    Invalid values fall back to the action's default; duplicates
+    keep the first action and fall back the later one (unbinding
+    it if its default is taken too). Never raises: a hand-edited
+    config.json can't stop the overlay starting. Pure."""
+    hotkeys, problems, taken = {}, [], {}
+    for config_key, label in HOTKEY_ACTIONS:
+        raw = cfg.get(config_key, HOTKEY_DEFAULTS[config_key])
+        combo = normalize_hotkey(raw)
+        if combo is None:
+            problems.append(
+                f"{label}: invalid keybind {raw!r}, using default "
+                f"{display_hotkey(HOTKEY_DEFAULTS[config_key])}")
+            combo = HOTKEY_DEFAULTS[config_key]
+        if combo and combo in taken:
+            fallback = HOTKEY_DEFAULTS[config_key]
+            problems.append(
+                f"{label}: {display_hotkey(combo)} already bound to "
+                f"{taken[combo]}")
+            combo = fallback if fallback not in taken else ""
+            problems.append(
+                f"{label}: using {display_hotkey(combo)} instead")
+        hotkeys[config_key] = combo
+        if combo:
+            taken[combo] = label
+    return hotkeys, problems
+
+
+def find_duplicate(hotkeys: dict, config_key: str, combo: str):
+    """Label of another action already using combo, else None."""
+    if not combo:
+        return None
+    for key, label in HOTKEY_ACTIONS:
+        if key != config_key and hotkeys.get(key) == combo:
+            return label
+    return None
+
+
+_TK_KEYSYMS = {
+    "escape": "esc", "return": "enter", "kp_enter": "enter",
+    "space": "space", "tab": "tab", "backspace": "backspace",
+    "delete": "delete", "insert": "insert", "home": "home",
+    "end": "end", "prior": "page up", "next": "page down",
+    "up": "up", "down": "down", "left": "left", "right": "right",
+    "caps_lock": "caps lock", "num_lock": "num lock",
+    "scroll_lock": "scroll lock", "print": "print screen",
+    "pause": "pause", "menu": "menu",
+}
+_TK_MODIFIER_KEYSYMS = {
+    "control_l", "control_r", "alt_l", "alt_r", "shift_l", "shift_r",
+    "super_l", "super_r", "win_l", "win_r", "meta_l", "meta_r",
+}
+
+
+def combo_from_tk_event(keysym: str, state: int):
+    """Tk KeyPress (keysym, state) -> normalized combo or None.
+
+    None for a bare modifier press (keep waiting for the real key)
+    or an unmappable key. State bits: shift 0x1, ctrl 0x4,
+    alt 0x8/0x20000 (Mod1/Mod3 vary by platform), win 0x40. Pure."""
+    sym = (keysym or "").lower()
+    if sym in _TK_MODIFIER_KEYSYMS:
+        return None
+    key = _TK_KEYSYMS.get(sym, sym)
+    if key.startswith("kp_"):
+        key = key[3:]
+    mods = []
+    if state & 0x4:
+        mods.append("ctrl")
+    if state & 0x8 or state & 0x20000:
+        mods.append("alt")
+    if state & 0x1:
+        mods.append("shift")
+    if state & 0x40:
+        mods.append("win")
+    # Shifted punctuation reports the shifted glyph; keep the base
+    # key so the bind matches what `keyboard` sees.
+    shifted = {"!": "1", "@": "2", "#": "3", "$": "4", "%": "5",
+               "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+               "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\",
+               ":": ";", '"': "'", "<": ",", ">": ".", "?": "/",
+               "~": "`"}
+    if "shift" in mods and key in shifted:
+        key = shifted[key]
+    return normalize_hotkey("+".join(mods + [key]))
+
+
+def save_hotkeys(hotkeys: dict, path=None) -> None:
+    """Persist binds into config.json, preserving other settings."""
+    path = Path(path) if path else CONFIG_PATH
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    for config_key, _label in HOTKEY_ACTIONS:
+        data[config_key] = hotkeys.get(config_key, "")
+    path.write_text(json.dumps(data, indent=2) + "\n",
+                    encoding="utf-8")
+
+
+# --------------------------------------------------------------------------
+# Auto-hide for Alt+F / Ctrl+F results (labels + panel)
+# --------------------------------------------------------------------------
+
+CLICK_GRACE_SECONDS = 0.3  # ignore clicks right after results appear
+
+
+def auto_hide_settings(cfg: dict) -> tuple[float, bool]:
+    """(timeout_seconds, hide_on_click) from config, validated.
+
+    Click-only by default: the timeout is opt-in via
+    "label_timeout_enabled": true. Without that flag the timeout is
+    0 (never) regardless of "label_timeout_seconds" — in particular
+    an old config with the previously shipped value 10 is ignored,
+    so updating never silently restores the timer. When enabled,
+    label_timeout_seconds defaults to 10 and invalid values fall
+    back to 10; 0 (or negative) = never. Pure — unit tested."""
+    if not cfg.get("label_timeout_enabled", False):
+        timeout = 0.0
+    else:
+        try:
+            timeout = float(cfg.get("label_timeout_seconds", 10))
+        except (TypeError, ValueError):
+            timeout = 10.0
+        if timeout != timeout:  # NaN
+            timeout = 10.0
+        timeout = max(timeout, 0.0)
+    hide_on_click = cfg.get("hide_on_click", True)
+    return timeout, bool(hide_on_click)
+
+
+def should_hide_on_click(now: float, armed_at, x: int, y: int,
+                         panel_bounds=None,
+                         grace: float = CLICK_GRACE_SECONDS) -> bool:
+    """Decide whether a global click hides scan results. Pure.
+
+    No hide when not armed, during the grace period after showing
+    (the click that opened the stash tab / reward window must not
+    instantly clear the results), or when the click lands inside the
+    panel itself (Open trade search / Close / drag keep working)."""
+    if armed_at is None or now - armed_at < grace:
+        return False
+    if panel_bounds is not None:
+        bx, by, bw, bh = panel_bounds
+        if bx <= x < bx + bw and by <= y < by + bh:
+            return False
+    return True
+
+
+class GlobalClickWatcher:
+    """Windows WH_MOUSE_LL hook reporting mouse-button presses.
+
+    Observe-only: the callback always forwards via CallNextHookEx, so
+    clicks are never blocked or delayed beyond a trivial check, and
+    nothing is sent to the game. Injected (synthetic) clicks are
+    ignored. No-op off Windows. Runs its own message-loop thread."""
+
+    _DOWN_MESSAGES = (0x0201, 0x0204, 0x0207, 0x020B)  # L/R/M/X down
+    _LLMHF_INJECTED = 0x1
+
+    def __init__(self, callback):
+        self._callback = callback
+        self._hook = None
+        self._proc = None  # keep alive for the hook's lifetime
+
+    def start(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        threading.Thread(target=self._run, daemon=True,
+                         name="click-watcher").start()
+        return True
+
+    def _run(self):
+        try:
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+        except Exception as e:  # noqa: BLE001 - feature just stays off
+            print(f"[auto-hide] click watcher unavailable: {e!r}")
+            return
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        class MSLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [("pt", POINT),
+                        ("mouseData", ctypes.c_uint32),
+                        ("flags", ctypes.c_uint32),
+                        ("time", ctypes.c_uint32),
+                        ("dwExtraInfo", ctypes.c_size_t)]
+
+        class MSG(ctypes.Structure):
+            _fields_ = [("hwnd", ctypes.c_void_p),
+                        ("message", ctypes.c_uint),
+                        ("wParam", ctypes.c_size_t),
+                        ("lParam", ctypes.c_ssize_t),
+                        ("time", ctypes.c_uint32),
+                        ("pt", POINT)]
+
+        hookproc = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, ctypes.c_int,
+            ctypes.c_size_t, ctypes.c_ssize_t)
+        user32.CallNextHookEx.restype = ctypes.c_ssize_t
+        user32.CallNextHookEx.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_size_t, ctypes.c_ssize_t]
+        user32.SetWindowsHookExW.restype = ctypes.c_void_p
+        user32.SetWindowsHookExW.argtypes = [
+            ctypes.c_int, hookproc, ctypes.c_void_p, ctypes.c_uint]
+        kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+        kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+
+        def proc(n_code, w_param, l_param):
+            try:
+                if n_code >= 0 and w_param in self._DOWN_MESSAGES:
+                    info = ctypes.cast(
+                        l_param,
+                        ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                    if not info.flags & self._LLMHF_INJECTED:
+                        self._callback(info.pt.x, info.pt.y)
+            except Exception:  # noqa: BLE001 - never break the hook
+                pass
+            return user32.CallNextHookEx(
+                self._hook, n_code, w_param, l_param)
+
+        self._proc = hookproc(proc)
+        self._hook = user32.SetWindowsHookExW(
+            14, self._proc, kernel32.GetModuleHandleW(None), 0)
+        if not self._hook:
+            print("[auto-hide] click watcher hook failed; "
+                  "click-to-hide off (Esc still works)")
+            return
+        print("[auto-hide] click watcher active "
+              "(scan results hide on click)")
+        msg = MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+
+# --------------------------------------------------------------------------
+# Stash price labels (drawn on the slots themselves)
+# --------------------------------------------------------------------------
+
+def label_specs(slot_results, rates, highlight_best=False):
+    """Pure layout: [(x, y, text, color)] anchored bottom-right of slot.
+
+    Per-stack total, Pierre's price rule via format_price. Color:
+    >= 1 div gold, >= 1 chaos white, else muted. Unpriced slots get
+    no label. Kept pure so the annotated-screenshot test can render
+    the exact same specs with PIL. highlight_best (reward windows):
+    the most valuable slot's label gets a ★ prefix + gold, so the
+    best pick is obvious at a glance."""
+    priced = [s for s in slot_results
+              if s.get("rect") and s.get("unit_value") is not None]
+    best = max(priced, key=lambda s: s["total"], default=None) \
+        if highlight_best else None
+    specs = []
+    for s in priced:
+        total = s["total"]
+        if total >= 1:
+            color = "#ffd75e"
+        elif total * rates.get("chaos", 0) >= 1:
+            color = "#ffffff"
+        else:
+            color = "#b8ab90"
+        text = format_price(total, rates)
+        if s is best and total > 0:
+            text = "★ " + text
+            color = "#ffd75e"
+        x, y, w, h = s["rect"]
+        specs.append((x + w - 2, y + h - 2, text, color))
+    return specs
+
+
+def total_pill_specs(entries, img_size, rates):
+    """Pure layout for total-worth pills: [(x, y, text, style)].
+
+    entries: [(label, result_or_None, (fallback_x_frac,
+    fallback_y_frac)[, placement])]. Default placement "below":
+    pill centered at the bottom of its panel, x = center of the
+    scanned slots' bounding box, y = below the lowest slot
+    (stash; Pierre asked a bit lower, 2026-12-19); style None
+    (draw() uses the big font, box sized to the text, y = text
+    bottom anchor). Placement "gold" (inventory): pill right of
+    the gold counter under the inventory grid, so it never covers
+    inventory slots — fixed anchor measured at 3440x1440 (grid
+    left = width-867, gold counter ~140px wide), scaled by
+    height. Its style is (font_size, box_height): the box is
+    EXACTLY the gold counter box's height (Pierre, 2026-12-19:
+    same box size as the gold), y = box center on the gold row.
+    With no slots (empty tab / panel not detected) the fallback
+    fraction of the screen is used for "below".
+    Text uses Pierre's price rule via format_price."""
+    width, height = img_size
+    scale = height / 1440
+    specs = []
+    for entry in entries:
+        label, result, (fx, fy) = entry[:3]
+        placement = entry[3] if len(entry) > 3 else "below"
+        total = result["total_value"] if result else 0.0
+        text = f"{label}: {format_price(total, rates)}"
+        style = None
+        if placement == "gold":
+            # Pill just right of the gold counter, below the grid,
+            # box the same height as the gold counter box.
+            # Measured on Pierre's full-res screenshot
+            # (image-509b9dac.jpg, 3439x1439): gold box border
+            # top y=1157, bottom y=1196 -> 40px tall, center
+            # y=1176.5; gold digits y=1166..1184. The old pill
+            # (16pt bold, text-sized box, 2px border) read bigger
+            # than the gold box, so: fixed 40px box height,
+            # 15pt font to fit inside it, 1px border in draw(),
+            # y = box center (1176.5) so top/bottom align with
+            # the gold box. Tk rectangles are inclusive: a
+            # 40px-tall box spanning y=1157..1196 has center
+            # 1176.5 and coordinate span 39 — using center 1177
+            # with span 40 drew 1157..1197, bottom 1px low
+            # (Pierre, 2026-12-19). NOTE: styled specs anchor
+            # at the CENTER
+            # in draw(); unstyled keep the old text-bottom anchor.
+            x = width - 607 * scale
+            y = 1176.5 * scale
+            style = (15, 39 * scale)
+        else:
+            rects = []
+            if result:
+                rects = [s["rect"] for s in result.get("slots", [])
+                         if s.get("rect")]
+                rects += list(result.get("unrecognized_rects", []))
+            if rects:
+                x = (min(r[0] for r in rects)
+                     + max(r[0] + r[2] for r in rects)) / 2
+                y = max(r[1] + r[3] for r in rects) + 64 * scale
+            else:
+                x, y = width * fx, height * fy
+        x = min(max(x, 90), width - 90)
+        y = min(max(y, 40), height - 12)
+        specs.append((int(x), y if style else int(y), text, style))
+    return specs
+
+
+def merge_scan_matches(ocr_matches, icon_matches):
+    """Merge Ctrl+F's two passes into one value-sorted list.
+
+    OCR name matches and icon matches can both see the same item
+    (e.g. a hovered reward: tooltip name + icon). Dedupe by name,
+    keeping the entry with the larger total (icon pass knows the
+    stack count; OCR knows printed xN). Unpriced icon matches
+    (unit_value None) are kept, sorted last. Pure — unit tested."""
+    merged: dict[str, dict] = {}
+    for source, matches in (("name", ocr_matches),
+                            ("icon", icon_matches)):
+        for m in matches or []:
+            entry = {"name": m["name"], "count": m["count"],
+                     "unit_value": m["unit_value"],
+                     "total": m["total"], "source": source}
+            prev = merged.get(m["name"])
+            if prev is None or entry["total"] > prev["total"]:
+                merged[m["name"]] = entry
+    return sorted(merged.values(), key=lambda m: -m["total"])
+
+
+def _set_dpi_awareness():
+    """Per-monitor DPI awareness BEFORE any Tk window exists.
+
+    Without it, on a scaled display tkinter coordinates are virtualized
+    (e.g. 2752x1152 at 125%) while screenshots/slot rects are physical
+    pixels (3440x1440) — label pills land off-slot or off-screen and
+    the fullscreen label window doesn't cover the game. Pierre's
+    labels printed "shown 3440x1440" but were invisible (2026-12-19)."""
+    try:
+        import ctypes
+        try:
+            # PROCESS_PER_MONITOR_DPI_AWARE = 2 (Win 8.1+)
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            print("[labels] DPI awareness: per-monitor")
+            return
+        except Exception:
+            pass
+        ctypes.windll.user32.SetProcessDPIAware()
+        print("[labels] DPI awareness: system")
+    except Exception as e:  # noqa: BLE001 - non-Windows / old Windows
+        print(f"[labels] DPI awareness not set: {e!r}")
+
+
+class LabelOverlay:
+    """Transparent click-through fullscreen canvas for slot labels.
+
+    Windows: magenta color-key transparency + WS_EX_TRANSPARENT /
+    WS_EX_NOACTIVATE via ctypes so labels never block clicks or steal
+    focus from the game. The window is created lazily at first draw
+    and mapped BEFORE items are drawn: creating it withdrawn at
+    startup and applying click-through styles to an unmapped window
+    left it invisible on Pierre's PC (2026-12-19) even though the
+    console said "label window shown"."""
+
+    KEY = "#ff00ff"  # transparency color key (never used in labels)
+
+    def __init__(self, root):
+        self.root = root
+        self.win = None
+        self.canvas = None
+
+    def _ensure_window(self):
+        if self.win is not None:
+            return
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.geometry(f"{win.winfo_screenwidth()}x"
+                     f"{win.winfo_screenheight()}+0+0")
+        self.canvas = tk.Canvas(win, bg=self.KEY, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.win = win
+        # Map first, THEN color-key + click-through: attributes and
+        # ex-styles applied to a withdrawn window don't reliably stick.
+        win.deiconify()
+        win.update_idletasks()
+        try:
+            win.attributes("-transparentcolor", self.KEY)
+        except tk.TclError as e:
+            print(f"[labels] transparentcolor failed: {e!r}")
+        self._click_through()
+        print(f"[labels] window created: screen "
+              f"{win.winfo_screenwidth()}x{win.winfo_screenheight()}, "
+              f"tk scaling={win.tk.call('tk', 'scaling')}")
+
+    def _hwnd(self):
+        import ctypes
+        hwnd = self.win.winfo_id()
+        parent = ctypes.windll.user32.GetParent(hwnd)
+        return parent or hwnd
+
+    def _click_through(self):
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            hwnd = self._hwnd()
+            GWL_EXSTYLE = -20
+            WS_EX_LAYERED = 0x00080000
+            WS_EX_TRANSPARENT = 0x00000020
+            WS_EX_NOACTIVATE = 0x08000000
+            # 64-bit correct: SetWindowLongW truncates the pointer-sized
+            # value; use the Ptr variant with explicit signatures.
+            user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND,
+                                                 ctypes.c_int]
+            user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND,
+                                                 ctypes.c_int,
+                                                 ctypes.c_ssize_t]
+            style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongPtrW(
+                hwnd, GWL_EXSTYLE,
+                style | WS_EX_LAYERED | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE)
+            # Force topmost in the Win32 z-order too (tk -topmost alone
+            # can lose to a borderless-fullscreen game).
+            HWND_TOPMOST = -1
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE = 0x2, 0x1, 0x10
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        except Exception as e:  # noqa: BLE001 - labels still work
+            print(f"[labels] click-through setup failed: {e!r} "
+                  "(labels still draw; Esc hides them)")
+
+    def draw(self, specs, unrecognized_rects=(), totals=()):
+        print(f"[labels] drawing {len(specs)} price labels; "
+              f"first specs: {specs[:3]}")
+        try:
+            self._ensure_window()
+            self.win.geometry(f"{self.win.winfo_screenwidth()}x"
+                              f"{self.win.winfo_screenheight()}+0+0")
+            self.win.deiconify()
+            self.win.update_idletasks()
+            try:
+                self.win.attributes("-transparentcolor", self.KEY)
+            except tk.TclError:
+                pass
+            c = self.canvas
+            c.delete("all")
+            font = ("Segoe UI", 11, "bold")
+            for x, y, text, color in specs:
+                tid = c.create_text(x, y, text=text, font=font,
+                                    anchor="se", fill=color)
+                bbox = c.bbox(tid)
+                if bbox:
+                    x0, y0, x1, y1 = bbox
+                    pill = c.create_rectangle(
+                        x0 - 4, y0 - 1, x1 + 4, y1 + 1,
+                        fill="#14100c", outline="#c8a24a", width=1)
+                    c.tag_lower(pill, tid)
+            for x, y, w, h in unrecognized_rects:
+                c.create_text(x + w - 4, y + h - 2, text="?",
+                              font=font, anchor="se", fill="#8a7f68")
+            # Total-worth pills: bigger, gold text — the Alt+F
+            # headline numbers. Unstyled: 16pt, box sized to the
+            # text, (x, y) = text bottom anchor. Styled
+            # (font_size, box_height) — the inventory pill beside
+            # the gold counter: (x, y) = box CENTER, box exactly
+            # box_height tall (same height as the gold counter
+            # box), 1px border like the gold box, font sized to
+            # fit inside it.
+            total_font = ("Segoe UI", 16, "bold")
+            for spec in totals:
+                x, y, text = spec[:3]
+                style = spec[3] if len(spec) > 3 else None
+                if style:
+                    font_size, box_h = style
+                    tid = c.create_text(
+                        x, y, text=text, anchor="center",
+                        font=("Segoe UI", font_size, "bold"),
+                        fill="#ffd75e")
+                    bbox = c.bbox(tid)
+                    if bbox:
+                        x0, _y0, x1, _y1 = bbox
+                        pill = c.create_rectangle(
+                            x0 - 8, y - box_h / 2, x1 + 8,
+                            y + box_h / 2,
+                            fill="#14100c", outline="#c8a24a",
+                            width=1)
+                        c.tag_lower(pill, tid)
+                    continue
+                tid = c.create_text(x, y, text=text, font=total_font,
+                                    anchor="s", fill="#ffd75e")
+                bbox = c.bbox(tid)
+                if bbox:
+                    x0, y0, x1, y1 = bbox
+                    pill = c.create_rectangle(
+                        x0 - 10, y0 - 4, x1 + 10, y1 + 4,
+                        fill="#14100c", outline="#c8a24a", width=2)
+                    c.tag_lower(pill, tid)
+            self.win.lift()
+            self.win.attributes("-topmost", True)
+            self.win.update_idletasks()
+            self._click_through()
+            print("[labels] label window shown "
+                  f"({self.win.winfo_width()}x"
+                  f"{self.win.winfo_height()} at "
+                  f"{self.win.winfo_x()},{self.win.winfo_y()}, "
+                  f"canvas {c.winfo_width()}x{c.winfo_height()}, "
+                  f"items={len(c.find_all())}, "
+                  f"viewable={self.win.winfo_viewable()})")
+        except Exception as e:  # noqa: BLE001 - panel still works
+            print(f"[labels] FAILED to draw labels: {e!r}")
+
+    def hide(self):
+        if self.win is not None:
+            self.canvas.delete("all")
+            self.win.withdraw()
+
+
+class LootTracker:
+    """Session + per-map log of items Pierre price-checked.
+
+    Deliberately NOT automatic drop detection (constant OCR is
+    ToS-gray and unreliable): items land here via Ctrl+E price
+    checks. Shift+F11 (or the panel button) closes the current
+    map and starts the next, so div/hour and per-map totals are
+    real. Alt+F/Ctrl+F scans stay display-only (logging whole
+    stash/inventory scans would double-count)."""
+
+    def __init__(self, path=None):
+        self.path = path or LOOT_PATH
+        self.entries: list[dict] = []
+        self.session_start = time.time()
+        self.maps: list[dict] = []        # closed maps
+        self.map_start = self.session_start
+        self.current_map = 1
+        if self.path.exists():
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                self.entries = data.get("entries", [])
+                self.session_start = data.get(
+                    "session_start", self.session_start)
+                self.maps = data.get("maps", [])
+                self.map_start = data.get("map_start", self.map_start)
+                self.current_map = data.get(
+                    "current_map", len(self.maps) + 1)
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    def add(self, name: str, divine_value: float,
+            source: str = "price-check"):
+        self.entries.append({"name": name, "divine": divine_value,
+                             "time": time.time(), "source": source,
+                             "map": self.current_map})
+        self._save()
+
+    def new_map(self, now: float | None = None) -> dict:
+        """Close current map, start the next. Returns closed map."""
+        now = now or time.time()
+        closed = {"map": self.current_map, "start": self.map_start,
+                  "end": now, "seconds": max(0.0, now - self.map_start),
+                  "items": len(self.map_entries),
+                  "divine": self.map_total_divine}
+        self.maps.append(closed)
+        self.current_map += 1
+        self.map_start = now
+        self._save()
+        return closed
+
+    def reset(self):
+        self.entries = []
+        self.maps = []
+        self.session_start = time.time()
+        self.map_start = self.session_start
+        self.current_map = 1
+        self._save()
+
+    def _save(self):
+        self.path.write_text(json.dumps(
+            {"session_start": self.session_start,
+             "entries": self.entries, "maps": self.maps,
+             "map_start": self.map_start,
+             "current_map": self.current_map},
+            indent=2), encoding="utf-8")
+
+    @property
+    def total_divine(self) -> float:
+        return sum(e["divine"] for e in self.entries)
+
+    @property
+    def map_entries(self) -> list[dict]:
+        return [e for e in self.entries
+                if e.get("map", 1) == self.current_map]
+
+    @property
+    def map_total_divine(self) -> float:
+        return sum(e["divine"] for e in self.map_entries)
+
+    def stats(self, now: float | None = None) -> dict:
+        now = now or time.time()
+        session_secs = max(0.0, now - self.session_start)
+        map_secs = max(0.0, now - self.map_start)
+        best = max(self.entries, key=lambda e: e["divine"],
+                   default=None)
+        return {
+            "session_seconds": session_secs,
+            "div_per_hour": (self.total_divine / (session_secs / 3600)
+                             if session_secs >= 60 else None),
+            "map_seconds": map_secs,
+            "map_div_per_hour": (self.map_total_divine
+                                 / (map_secs / 3600)
+                                 if map_secs >= 60 else None),
+            "maps_completed": len(self.maps),
+            "current_map": self.current_map,
+            "avg_div_per_map": (sum(m["divine"] for m in self.maps)
+                                / len(self.maps) if self.maps else None),
+            "best_drop": best,
+        }
+
+
+def _fmt_duration(seconds: float) -> str:
+    mins = int(seconds // 60)
+    return f"{mins // 60}h{mins % 60:02d}" if mins >= 60 else f"{mins} min"
+
+
+def loot_lines(loot: LootTracker, rates: dict,
+               now: float | None = None,
+               hotkeys: dict | None = None) -> list[str]:
+    """F11 panel body (pure — unit tested)."""
+    st = loot.stats(now)
+    def all_units(div):
+        return (f"{format_price(div, rates)}  "
+                f"({div * rates.get('chaos', 0):.1f} chaos / "
+                f"{div * rates.get('exalted', 0):.0f} ex)")
+    dph = (f"{st['div_per_hour']:.2f} div/h"
+           if st["div_per_hour"] is not None else "div/h: —")
+    lines = [
+        f"Session {_fmt_duration(st['session_seconds'])}   "
+        f"Items {len(loot.entries)}   {dph}",
+        f"Total: {all_units(loot.total_divine)}",
+        f"Map #{st['current_map']} "
+        f"({_fmt_duration(st['map_seconds'])}, "
+        f"{len(loot.map_entries)} items): "
+        f"{all_units(loot.map_total_divine)}",
+        f"Maps done: {st['maps_completed']}"
+        + (f"   avg {format_price(st['avg_div_per_map'], rates)}/map"
+           if st["avg_div_per_map"] is not None else ""),
+    ]
+    if st["best_drop"]:
+        b = st["best_drop"]
+        lines.append(f"Best drop: {b['name']} "
+                     f"{format_price(b['divine'], rates)}")
+    lines.append("")
+    for e in loot.entries[-12:]:
+        lines.append(f"[#{e.get('map', 1)}] {e['name']:<34} "
+                     f"{format_price(e['divine'], rates):>10}")
+    if not loot.entries:
+        lines.append("Nothing yet — Ctrl+E items and they land here.")
+    lines.append("")
+    hk = hotkeys or HOTKEY_DEFAULTS
+    lines.append(f"{display_hotkey(hk['hotkey_loot_new_map'])} / button: "
+                 f"new map. {display_hotkey(hk['hotkey_hide'])}/click closes.")
+    return lines
+
+
+def exchange_lines(ninja, hotkeys: dict | None = None) -> list[str]:
+    """Currency exchange helper body (pure — unit tested):
+    live rates, conversions, what 1 div buys, top exchange items,
+    best stackables to sell for chaos."""
+    rates = ninja.rates
+    chaos, ex = rates.get("chaos", 0), rates.get("exalted", 0)
+    lines = [f"1 div = {chaos:.1f} chaos = {ex:.0f} ex"
+             + (f"   •   1 chaos = {ex / chaos:.1f} ex" if chaos else ""),
+             f"10 div = {10 * chaos:.0f} chaos = {10 * ex:.0f} ex   •   "
+             f"100 chaos = {100 / chaos:.2f} div" if chaos else "",
+             ""]
+    currency = ninja.categories.get("Currency", [])
+    lines.append("— What 1 div buys —")
+    for name, value in currency[:8]:
+        if value > 0:
+            lines.append(f"{name:<34} x{1 / value:,.0f}   "
+                         f"({format_price(value, rates)} each)")
+    lines.append("")
+    lines.append("— Top exchange items (all categories) —")
+    everything = []
+    for cat, rows in ninja.categories.items():
+        if cat.startswith("Unique") or cat == "PrecursorTablets":
+            continue
+        everything += [(name, value, cat) for name, value in rows]
+    for name, value, cat in sorted(everything, key=lambda r: -r[1])[:12]:
+        lines.append(f"{name:<34} {format_price(value, rates):>10}  {cat}")
+    lines.append("")
+    lines.append("— Best to sell for chaos (0.5–3 chaos each) —")
+    sellable = [(n, v) for n, v, _c in everything
+                if chaos and 0.5 <= v * chaos <= 3]
+    for name, value in sorted(sellable, key=lambda r: -r[1])[:10]:
+        lines.append(f"{name:<34} {value * chaos:.1f} chaos each")
+    lines.append("")
+    lines.append(f"Prices {price_age_text(ninja.fetched_at)} "
+                 f"(poe.ninja, refreshes ~hourly upstream; "
+                 f"{display_hotkey((hotkeys or HOTKEY_DEFAULTS)['hotkey_refresh_prices'])} revalidates)")
+    return lines
+
+
+class Overlay:
+    BG = "#14100c"
+    FG = "#e8dcc3"
+    ACCENT = "#c8a24a"
+    MUTED = "#9a8f78"
+    GOOD = "#7fc97f"
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.hotkeys, self._hotkey_problems = sanitize_hotkeys(cfg)
+        cfg.update(self.hotkeys)
+        self._hotkey_handles = {}
+        self._settings_win = None
+        self._capture_key = None  # config key being rebound
+        self._settings_buttons = {}
+        self._settings_status = None
+        self.ninja = NinjaClient(cfg["league"], cfg["ninja_ttl_seconds"])
+        self.trade = TradeClient(cfg["league"], cfg.get("poesessid", ""))
+        self.loot = LootTracker()
+        self.last_trade_url = ""
+        self._busy = False
+        self._scanning = False
+        self._stash_scanning = False
+        self._templates = None  # (names, matrix, coarse, metas)
+        self._name_index = None  # (fetched_at, index) for Ctrl+F matching
+        # Auto-hide state for Alt+F / Ctrl+F results (main thread only,
+        # except _auto_hide_armed_at/_panel_bounds reads from the click
+        # watcher thread — plain tuple/float reads, safe enough).
+        self._auto_hide_token = 0
+        self._auto_hide_armed_at = None
+        self._auto_hide_after_id = None
+        self._panel_bounds = None
+        self._click_watcher = None
+        # Prewarm in background: prices + cached templates, so the first
+        # scan doesn't pay network/template costs. Never downloads icons
+        # unprompted — only loads them if a previous scan fetched them.
+        threading.Thread(target=self._prewarm, daemon=True).start()
+
+        _set_dpi_awareness()
+        self.root = tk.Tk()
+        self.root.title("Exalt Eye")
+        self.root.overrideredirect(True)          # borderless
+        self.root.attributes("-topmost", True)    # over Windowed Fullscreen
+        try:
+            self.root.attributes("-alpha", float(cfg.get("opacity", 0.92)))
+        except tk.TclError:
+            pass
+        self.root.configure(bg=self.BG)
+        self.root.withdraw()  # start hidden; hotkeys show panels
+
+        self.title_lbl = tk.Label(self.root, text="", bg=self.BG, fg=self.ACCENT,
+                                  font=("Segoe UI", 13, "bold"), anchor="w")
+        self.title_lbl.pack(fill="x", padx=12, pady=(10, 2))
+        self.body = tk.Label(self.root, text="", bg=self.BG, fg=self.FG,
+                             font=("Consolas", 11), justify="left", anchor="nw")
+        self.body.pack(fill="both", expand=True, padx=12, pady=4)
+
+        self.action_row = tk.Frame(self.root, bg=self.BG)
+        self.action_row.pack(fill="x", padx=12, pady=(2, 0))
+        btn_row = tk.Frame(self.root, bg=self.BG)
+        btn_row.pack(fill="x", padx=12, pady=(2, 10))
+        self.trade_btn = tk.Button(btn_row, text="Open trade search",
+                                   command=self._open_trade, bg="#2a2118",
+                                   fg=self.FG, relief="flat", padx=8)
+        self.trade_btn.pack(side="left")
+        self.close_btn = tk.Button(
+            btn_row, text=self._close_btn_text(), command=self.hide,
+            bg="#2a2118", fg=self.FG, relief="flat", padx=8)
+        self.close_btn.pack(side="right")
+        # Drag to move
+        for w in (self.root, self.title_lbl, self.body):
+            w.bind("<ButtonPress-1>", self._drag_start)
+            w.bind("<B1-Motion>", self._drag_move)
+        self.labels = LabelOverlay(self.root)
+        if auto_hide_settings(cfg)[1]:
+            self._click_watcher = GlobalClickWatcher(
+                self._on_global_click)
+            self._click_watcher.start()
+
+
+    def _ensure_templates(self, title):
+        """Templates with metadata; downloads icons if manifest is
+        stale (version bump / weekly refresh). ensure_icons is a
+        no-op file check when fresh, so calling it every scan is
+        cheap and guarantees new icon sets actually apply."""
+        def progress(done, total, note):
+            if total:
+                self.show(title, f"Downloading icon database… "
+                                 f"{done}/{total}\n(one-time, "
+                                 "refreshed weekly)")
+            else:
+                self.show(title, "Fetching icon list from poe.ninja…")
+        manifest = ensure_icons(self.cfg["league"], progress)
+        if self._templates is None or \
+                len(self._templates[0]) != len(manifest["items"]):
+            self.show(title, "Preparing icon templates…")
+            self._templates = load_templates_with_meta(manifest)
+            names, _matrix, _coarse, metas = self._templates
+            # Build unique/gem matrices now (download/reload path),
+            # not mid-scan; also makes parallel stash+inventory safe.
+            prewarm_uniques(names, metas)
+        return self._templates
+
+    def _prewarm(self):
+        # Parallel prewarm: prices, templates+unique matrices, and
+        # trade stat patterns are independent — running them in
+        # three threads means startup readiness = slowest one
+        # (ninja fetch ~2s), not their sum. All background; the
+        # window/hotkeys are usable immediately.
+        def prices():
+            try:
+                ninja = self.ninja.prices()
+                self.trade.rates = ninja.rates
+                self._name_index = (ninja.fetched_at,
+                                    build_name_index(ninja.categories))
+                print(f"[prices] poe.ninja loaded "
+                      f"({price_age_text(ninja.fetched_at)}); "
+                      f"1 div = {ninja.rates.get('chaos', 0):.1f} chaos")
+            except Exception:  # noqa: BLE001 - first real use retries
+                pass
+        def templates():
+            try:
+                manifest = _load_manifest()
+                if manifest and _manifest_fresh(manifest,
+                                                self.cfg["league"]):
+                    self._templates = load_templates_with_meta(manifest)
+                    names, _m, _c, metas = self._templates
+                    prewarm_uniques(names, metas)
+            except Exception:  # noqa: BLE001 - first scan will load
+                pass
+        def stats():
+            try:
+                self.trade._load_stats()
+            except Exception:  # noqa: BLE001 - first price check retries
+                pass
+        for fn in (prices, templates, stats):
+            threading.Thread(target=fn, daemon=True).start()
+
+    # ------------------------------------------------------------- window
+    def _drag_start(self, e):
+        self._dx, self._dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
+
+    def _drag_move(self, e):
+        self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+        self._update_panel_bounds()
+
+    def _update_panel_bounds(self):
+        try:
+            self._panel_bounds = (self.root.winfo_x(),
+                                  self.root.winfo_y(),
+                                  self.root.winfo_width(),
+                                  self.root.winfo_height())
+        except Exception:  # noqa: BLE001 - bounds only gate click-hide
+            self._panel_bounds = None
+
+    # ---------------------------------------------------------- auto-hide
+    def _arm_auto_hide(self):
+        """Arm click hide for fresh Alt+F/Ctrl+F results.
+
+        Called on the main thread when final scan results show; a new
+        scan re-arms, resetting the grace period (and the opt-in
+        timeout timer, when label_timeout_enabled is set)."""
+        self._disarm_auto_hide()
+        self._auto_hide_armed_at = time.monotonic()
+        timeout, _ = auto_hide_settings(self.cfg)
+        if timeout > 0:
+            token = self._auto_hide_token
+            self._auto_hide_after_id = self.root.after(
+                int(timeout * 1000),
+                lambda: self._auto_hide_expired(token))
+
+    def _disarm_auto_hide(self):
+        self._auto_hide_token += 1
+        self._auto_hide_armed_at = None
+        if self._auto_hide_after_id is not None:
+            try:
+                self.root.after_cancel(self._auto_hide_after_id)
+            except Exception:  # noqa: BLE001 - already fired/gone
+                pass
+            self._auto_hide_after_id = None
+
+    def _auto_hide_expired(self, token):
+        if token == self._auto_hide_token \
+                and self._auto_hide_armed_at is not None:
+            self.hide()
+
+    def _on_global_click(self, x, y):
+        """Click watcher thread: schedule hide on the main thread.
+
+        Panel-internal clicks are excluded so Open trade search /
+        Close / drag still work; the grace period covers the click
+        that opened the tab/reward window just before the scan."""
+        if not should_hide_on_click(time.monotonic(),
+                                    self._auto_hide_armed_at, x, y,
+                                    self._panel_bounds):
+            return
+        token = self._auto_hide_token
+
+        def _hide_if_current():
+            if token == self._auto_hide_token \
+                    and self._auto_hide_armed_at is not None:
+                self.hide()
+        try:
+            self.root.after(0, _hide_if_current)
+        except Exception:  # noqa: BLE001 - shutting down
+            pass
+
+    def show(self, title: str, body: str, near_mouse: bool = True,
+             auto_hide: bool = False, actions=None):
+        """Show the panel. auto_hide=True only for final Alt+F/Ctrl+F
+        results: arms click-to-hide (+ opt-in timeout timer).
+        Any other panel (progress, price check, categories) disarms,
+        so a stale scan timer never hides an unrelated panel."""
+        def _do():
+            self.title_lbl.config(text=f"Exalt Eye — {title}")
+            self.body.config(text=body)
+            for w in self.action_row.winfo_children():
+                w.destroy()
+            for label, cmd in (actions or []):
+                tk.Button(self.action_row, text=label, command=cmd,
+                          bg="#2a2118", fg=self.ACCENT, relief="flat",
+                          padx=8).pack(side="left", padx=(0, 6))
+            self.root.update_idletasks()
+            if near_mouse:
+                x = self.root.winfo_pointerx() + 24
+                y = self.root.winfo_pointery() + 24
+                # Keep on screen (ultrawide-friendly clamp)
+                x = min(x, self.root.winfo_screenwidth() - self.root.winfo_width() - 8)
+                y = min(y, self.root.winfo_screenheight() - self.root.winfo_height() - 8)
+                self.root.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+            self.root.deiconify()
+            self.root.attributes("-topmost", True)
+            self.root.update_idletasks()
+            self._update_panel_bounds()
+            if auto_hide:
+                self._arm_auto_hide()
+            else:
+                # Labels belong to scan results; an unrelated panel
+                # replacing them clears stale labels too.
+                self._disarm_auto_hide()
+                self.labels.hide()
+        self.root.after(0, _do)
+
+    def hide(self):
+        if getattr(self, '_settings_win', None) is not None and getattr(self, '_capture_key', None) is None:
+            self._close_settings()
+        self._disarm_auto_hide()
+        self.root.withdraw()
+        self.labels.hide()
+
+    def _progress(self, title, text):
+        """Scan progress: panel only when show_scan_panel is on.
+        Labels-only mode stays silent until results (errors and
+        the one-time icon download still use the panel)."""
+        if self.cfg.get("show_scan_panel", False):
+            self.show(title, text)
+
+    def _show_scan_results(self, specs, unrecognized, totals,
+                           panel_title, panel_body):
+        """Final Alt+F / Ctrl+F results.
+
+        Default (show_scan_panel off): labels + total pills only,
+        no panel window. With the config on, the full panel opens
+        too. Either way Esc / click hide everything (timeout only
+        if label_timeout_enabled):
+        labels-only mode arms the same auto-hide with no panel
+        bounds, so any click clears the pills."""
+        if self.cfg.get("show_scan_panel", False):
+            self.show(panel_title, panel_body, auto_hide=True)
+            # After the panel, so its raise can't bury the labels.
+            self.root.after(60, lambda: self.labels.draw(
+                specs, unrecognized, totals))
+            return
+        def _do():
+            self.root.withdraw()
+            self._panel_bounds = None
+            self.labels.draw(specs, unrecognized, totals)
+            self._arm_auto_hide()
+        self.root.after(0, _do)
+
+    def _open_trade(self):
+        if self.last_trade_url:
+            webbrowser.open(self.last_trade_url)
+
+    # ---------------------------------------------------------- price check
+    def price_check(self):
+        if self._busy:
+            return
+        self._busy = True
+        try:
+            # One user-triggered keystroke: the game's own copy-item shortcut.
+            keyboard.send("ctrl+c")
+            time.sleep(0.15)  # let the game fill the clipboard
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            text = ""
+        item = parse_item(text or "")
+        if item is None:
+            self.show("No item found",
+                      "Hover an item in game, then press the hotkey.\n"
+                      "(Clipboard didn't contain PoE2 item text.)")
+            self._busy = False
+            return
+        self.show(item.display_name, "Checking prices…")
+        threading.Thread(target=self._price_worker, args=(item,),
+                         daemon=True).start()
+
+    def _price_worker(self, item):
+        lines: list[str] = []
+        best_divine: float | None = None
+        try:
+            ninja = self.ninja.prices()
+            self.trade.rates = ninja.rates
+        except TradeUnavailable as e:
+            ninja = None
+            lines.append(f"poe.ninja unavailable: {e}")
+
+        # 1) Aggregated price by name (currency, uniques, stackables)
+        if ninja is not None:
+            lookup_name = item.name if item.rarity == "Unique" else item.base_type
+            value = ninja.lookup(lookup_name or "")
+            if value is not None:
+                stack = item.stack_size or 1
+                best_divine = value * stack
+                per = f"  ({format_price(value, ninja.rates)} each x{stack})" if stack > 1 else ""
+                lines.append(f"poe.ninja: {format_price(best_divine, ninja.rates)}{per}")
+
+        # 2) Live trade listings (gear, and uniques for a sanity check)
+        if item.rarity in ("Rare", "Magic", "Unique"):
+            try:
+                result = self.trade.search(
+                    item, roll_fraction=float(self.cfg.get("roll_fraction", 0.85)))
+                self.last_trade_url = result.search_url
+                if result.listings:
+                    med = result.median_divine
+                    if med is not None:
+                        best_divine = med
+                        lines.append(f"Trade median (cheapest {len(result.listings)}"
+                                     f" of {result.total}): "
+                                     f"{format_price(med, self.trade.rates)}")
+                    for lst in result.listings[:5]:
+                        lines.append(f"  {lst.amount:g} {lst.currency}"
+                                     f"   ({lst.seller})" if lst.seller
+                                     else f"  {lst.amount:g} {lst.currency}")
+                else:
+                    lines.append("Trade: no online listings matched.")
+            except RateLimited as e:
+                lines.append(f"Trade API rate-limited — retry in {e.retry_after:.0f}s.")
+            except TradeUnavailable as e:
+                lines.append(f"Trade API unavailable ({e}).")
+                lines.append("If this persists, add your POESESSID in config.json"
+                             " (see README).")
+
+        if best_divine is not None:
+            self.loot.add(item.display_name, best_divine)
+            lines.append("")
+            lines.append(f"Added to loot session: "
+                         f"{format_price(self.loot.total_divine, self.trade.rates)}"
+                         f" total, {len(self.loot.entries)} items")
+        lines.append(f"\nLeague: {self.cfg['league']}  •  prices "
+                     f"{self.ninja.age_text()}")
+        self.show(item.display_name, "\n".join(lines))
+        self._busy = False
+
+    # ---------------------------------------------------------- screen scan
+    def scan_screen(self):
+        """Ctrl+F: one screenshot, price names AND reward icons.
+
+        Two passes on the same screenshot: OCR of printed item names
+        (trade window, tooltips, listings) + icon matching of the
+        reward grid (mechanic reward windows are bare icons —
+        names only on hover, which OCR can't see). Recognized
+        reward icons get price labels, best pick starred; panel lists
+        everything merged, most valuable first.
+        """
+        if self._scanning:
+            return
+        self._scanning = True
+        self.hide()  # don't OCR our own panel
+        # Small delay so the panel is gone before the screenshot; the
+        # "Scanning…" panel only appears AFTER the capture (see worker).
+        threading.Timer(0.15, lambda: threading.Thread(
+            target=self._scan_worker, daemon=True).start()).start()
+
+    def _scan_worker(self):
+        # Whole body guarded: any failure shows in the panel instead of
+        # leaving it stuck on "Scanning…" (thread death = silent hang).
+        _t_start = time.monotonic()
+        _t = {}
+        try:
+            try:
+                img = capture_screen()
+                _t["capture"] = time.monotonic() - _t_start
+            except ScanUnavailable as e:
+                self.show("Screen scan unavailable", str(e), auto_hide=True)
+                return
+            self._progress("Screen scan", "Scanning… (fetching prices)")
+            try:
+                ninja = self.ninja.prices()
+                _t["prices"] = time.monotonic() - _t_start - _t["capture"]
+            except TradeUnavailable as e:
+                self.show("Screen scan", f"poe.ninja unavailable: {e}", auto_hide=True)
+                return
+            # Pass 1 (OCR printed names) and pass 2 (reward-grid icon
+            # matching) run in parallel on the same screenshot. A
+            # failure in either doesn't kill the other.
+            self._progress("Screen scan", "Scanning…")
+            ocr_state = {"matches": [], "error": None, "seconds": None}
+            def run_ocr():
+                _ot0 = time.monotonic()
+                try:
+                    ocr_lines = ocr_image(img)
+                    ocr_state["seconds"] = time.monotonic() - _ot0
+                    if (self._name_index is None
+                            or self._name_index[0] != ninja.fetched_at):
+                        self._name_index = (
+                            ninja.fetched_at,
+                            build_name_index(ninja.categories))
+                    ocr_state["matches"] = match_lines(
+                        ocr_lines, self._name_index[1])
+                except ScanUnavailable as e:
+                    ocr_state["error"] = str(e)
+                except Exception as e:  # noqa: BLE001 - icon pass lives
+                    ocr_state["error"] = f"OCR failed: {e}"
+                    print(f"[scan] OCR pass failed: {e!r}")
+            ocr_thread = threading.Thread(target=run_ocr, daemon=True)
+            ocr_thread.start()
+            icon_result, icon_error = None, None
+            try:
+                names, matrix, coarse, metas = \
+                    self._ensure_templates("Screen scan")
+                icon_result = scan_reward_window(
+                    img, names, matrix, ninja.lookup, coarse=coarse,
+                    progress=lambda t: self._progress("Screen scan", t),
+                    template_meta=metas)
+            except (StashScanUnavailable, TradeUnavailable) as e:
+                icon_error = str(e)
+            except Exception as e:  # noqa: BLE001 - OCR results still show
+                icon_error = f"icon matching failed: {e}"
+                print(f"[scan] reward icon pass failed: {e!r}")
+            _t["icon"] = time.monotonic() - _t_start
+            # OCR join cap (Ctrl+F live ~9s): full-screen ultrawide
+            # OCR (2 tiles + fuzzy match) must not hold the labels
+            # hostage when the icon pass already priced the reward
+            # window. Wait at most 1.2s more; a late OCR result is
+            # discarded (daemon thread, next scan re-OCRs fresh).
+            # With no icon matches (trade window/tooltip), OCR is
+            # the only pass — wait for it properly.
+            _join_t0 = time.monotonic()
+            if icon_result and icon_result.get("matches"):
+                ocr_thread.join(timeout=1.2)
+            else:
+                ocr_thread.join()
+            _t["ocr_wait"] = time.monotonic() - _join_t0
+            print(f"[timing] ctrl+f capture={_t.get('capture', 0):.2f}s "
+                  f"prices={_t.get('prices', 0):.2f}s "
+                  f"icon_done={_t['icon']:.2f}s "
+                  f"ocr={ocr_state['seconds']} "
+                  f"ocr_wait={_t['ocr_wait']:.2f}s "
+                  f"total={time.monotonic() - _t_start:.2f}s "
+                  f"ocr_alive={ocr_thread.is_alive()}")
+            ocr_matches = ocr_state["matches"] if not ocr_thread.is_alive() else []
+            ocr_error = ocr_state["error"]
+            matches = merge_scan_matches(
+                ocr_matches,
+                icon_result["matches"] if icon_result else [])
+            if not matches:
+                if ocr_error and icon_error:
+                    self.show("Screen scan unavailable",
+                              f"{ocr_error}\n\n{icon_error}", auto_hide=True)
+                    return
+                body = ("Nothing priced found on screen.\n\n"
+                        "Ctrl+F prices printed item names (trade "
+                        "window, tooltips) and reward-window icons "
+                        "(any mechanic reward window). Gear "
+                        "rewards aren't icon-priced — hover + Ctrl+E "
+                        "for those.")
+                pill = [(img.width // 2, img.height - 40,
+                         "Nothing priced found")]
+                self._show_scan_results([], [], pill,
+                                        "Screen scan", body)
+                return
+            lines = []
+            best = matches[0]
+            if best["unit_value"] is not None and best["total"] > 0:
+                lines.append(f"★ Best pick: {best['name']}"
+                             + (f" x{best['count']}"
+                                if best["count"] > 1 else "")
+                             + f" — {format_price(best['total'], ninja.rates)}")
+                lines.append("")
+            for i, m in enumerate(matches[:25]):
+                label = m["name"] + (f" x{m['count']}" if m["count"] > 1 else "")
+                if i == 0 and best["total"] > 0:
+                    label = "★ " + label
+                price = (format_price(m["total"], ninja.rates)
+                         if m["unit_value"] is not None
+                         else "no poe.ninja price")
+                lines.append(f"{label:<38} {price:>10}")
+            if len(matches) > 25:
+                lines.append(f"…and {len(matches) - 25} more")
+            total = sum(m["total"] for m in matches)
+            lines.append("")
+            lines.append(f"Total on screen: {format_price(total, ninja.rates)}"
+                         f"  •  {len(matches)} items")
+            if icon_result and icon_result["unmatched_cells"]:
+                lines.append(f"{icon_result['unmatched_cells']} reward "
+                             "icons unrecognized (gear — Ctrl+E to price)")
+            lines.append(f"League: {self.cfg['league']}  •  poe.ninja prices")
+            # Price labels on the reward icons themselves — the core
+            # deliverable: glance at the grid, grab the starred one.
+            # Labels-only by default; full sorted panel only with
+            # "show_scan_panel": true in config.json.
+            specs, unrec, totals = [], [], []
+            if icon_result and self.cfg.get("stash_labels", True):
+                specs = label_specs(icon_result["slots"], ninja.rates,
+                                    highlight_best=True)
+                unrec = (icon_result["unrecognized_rects"]
+                         if self.cfg.get("stash_labels_unrecognized")
+                         else [])
+                print(f"[labels] {len(specs)} reward label specs from "
+                      f"{len(icon_result['slots'])} slots")
+            if not specs and not self.cfg.get("show_scan_panel", False):
+                # OCR-only hit (trade window/tooltip) or labels off:
+                # one best-pick pill so the scan still answers.
+                text = f"★ {best['name']}"
+                if best["count"] > 1:
+                    text += f" x{best['count']}"
+                if best["unit_value"] is not None and best["total"] > 0:
+                    text += f" — {format_price(best['total'], ninja.rates)}"
+                totals = [(img.width // 2, img.height - 40, text)]
+            self._show_scan_results(specs, unrec, totals,
+                                    "Screen scan", "\n".join(lines))
+        except Exception as e:  # noqa: BLE001 - panel must never hang
+            self.show("Screen scan error",
+                      f"Something went wrong: {e}\n"
+                      "Try again; if it repeats, restart the overlay.",
+                      auto_hide=True)
+        finally:
+            self._scanning = False
+
+    # ---------------------------------------------------------- stash scan
+    def stash_scan(self):
+        """Alt+F: one screenshot, icon-match occupied stash slots.
+
+        Works on any special tab (Currency, Expedition, Abyss, ...):
+        occupied slots are detected generically in the stash panel and
+        each icon is matched against the poe.ninja icon database.
+        Manual "stash_grid" in config.json overrides detection with a
+        uniform grid (regular tabs). See stash_scan.py limitations.
+        """
+        if self._stash_scanning:
+            return
+        self._stash_scanning = True
+        self.hide()
+        threading.Timer(0.15, lambda: threading.Thread(
+            target=self._stash_worker, daemon=True).start()).start()
+
+    def _stash_worker(self):
+        # Whole body guarded: any failure shows in the panel instead of
+        # leaving it stuck on "Scanning stash icons…" forever.
+        try:
+            try:
+                img = capture_screen()
+            except ScanUnavailable as e:
+                self.show("Stash scan unavailable", str(e), auto_hide=True)
+                return
+            # Debug screenshot for calibration help: cropped JPEG in a
+            # background thread. (Full-res PNG save took ~1.8s and ran
+            # before the panel even updated.)
+            def _save_debug():
+                try:
+                    img.crop((0, 0, int(img.width * 0.30), img.height)) \
+                        .save(DEBUG_PATH, quality=80)
+                except OSError:
+                    pass
+            threading.Thread(target=_save_debug, daemon=True).start()
+            self._progress("Stash scan", "Scanning stash… (fetching prices)")
+            try:
+                ninja = self.ninja.prices()
+                self._ensure_templates("Stash scan")
+            except (TradeUnavailable, StashScanUnavailable) as e:
+                self.show("Stash scan unavailable", str(e), auto_hide=True)
+                return
+            names, matrix, coarse, metas = self._templates
+            grid = grid_from_config(self.cfg)
+
+            def stage(text):
+                self._progress("Stash scan", text)
+
+            def scan_stash_part():
+                if grid is not None:
+                    return (scan_stash(img, grid, names, matrix,
+                                       ninja.lookup, coarse=coarse,
+                                       progress=stage,
+                                       template_meta=metas),
+                            "manual grid")
+                slots = detect_slots(img)
+                result = scan_slots(img, slots, names, matrix,
+                                    ninja.lookup, coarse=coarse,
+                                    progress=stage,
+                                    template_meta=metas) if slots else None
+                return result, f"{len(slots)} slots detected"
+
+            def scan_inventory_part():
+                # Same screenshot: inventory grid (right panel, fixed
+                # 12x5 cells). Stackables, gems, tablets and uniques
+                # (multi-cell footprint match) price here; rare gear
+                # won't.
+                return scan_inventory(
+                    img, names, matrix, ninja.lookup,
+                    coarse=coarse, progress=stage, template_meta=metas)
+
+            try:
+                stage("Scanning stash + inventory…")
+                # Stash and inventory are independent regions of the
+                # same screenshot; unique/gem matrices are prewarmed
+                # before this point, so the two passes can overlap.
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    stash_future = pool.submit(scan_stash_part)
+                    inv_future = pool.submit(scan_inventory_part)
+                    result, mode = stash_future.result()
+                    inv_result = inv_future.result()
+                if result is None and inv_result is None:
+                    self.show("Stash scan",
+                              "No occupied stash slots detected.\n\n"
+                              "Open your stash (any tab) and press the "
+                              "hotkey again. If it still finds nothing, "
+                              "send stash_debug.jpg (saved next to the "
+                              "app) for calibration.", auto_hide=True)
+                    return
+            except StashScanUnavailable as e:
+                self.show("Stash scan unavailable", str(e), auto_hide=True)
+                return
+
+            def section(title, res, top_n):
+                out = [f"— {title} —"]
+                if res is None:
+                    out.append("No occupied slots detected.")
+                    return out
+                for m in res["matches"][:top_n]:
+                    label = m["name"] + (f" x{m['count']}"
+                                         if m["count"] > 1 else "")
+                    if m["unit_value"] is None:
+                        out.append(f"{label:<38} "
+                                   f"{'no poe.ninja price':>10}")
+                    else:
+                        out.append(f"{label:<38} "
+                                   f"{format_price(m['total'], ninja.rates):>10}")
+                if len(res["matches"]) > top_n:
+                    out.append(f"…and {len(res['matches']) - top_n} more")
+                if not res["matches"]:
+                    out.append("Slots found but no icons recognized.")
+                out.append(f"{title} total: "
+                           f"{format_price(res['total_value'], ninja.rates)}")
+                out.append(f"{res['occupied_cells']} occupied slots, "
+                           f"{res['unmatched_cells']} unrecognized "
+                           f"(gear/rare icons aren't priced)")
+                return out
+
+            lines = section("Stash tab", result, 20)
+            lines.append("")
+            lines += section("Inventory", inv_result, 12)
+            combined = ((result["total_value"] if result else 0)
+                        + (inv_result["total_value"] if inv_result else 0))
+            lines.append("")
+            lines.append(f"Combined total: "
+                         f"{format_price(combined, ninja.rates)} • {mode}")
+            lines.append("Estimate only — Ctrl+E anything valuable to confirm.")
+            # Labels + total-worth pills (stash bottom, inventory
+            # bottom) by default; full panel only with
+            # "show_scan_panel": true in config.json.
+            specs, unrec = [], []
+            if self.cfg.get("stash_labels", True):
+                all_slots = ((result.get("slots", []) if result else [])
+                             + (inv_result.get("slots", [])
+                                if inv_result else []))
+                specs = label_specs(all_slots, ninja.rates)
+                if self.cfg.get("stash_labels_unrecognized"):
+                    unrec = ((result.get("unrecognized_rects", [])
+                              if result else [])
+                             + (inv_result.get("unrecognized_rects", [])
+                                if inv_result else []))
+                print(f"[labels] {len(specs)} label specs from "
+                      f"{len(all_slots)} slots (stash + inventory)")
+            else:
+                print("[labels] stash_labels disabled in config")
+            totals = total_pill_specs(
+                [("Stash", result, (0.13, 0.78)),
+                 ("Inventory", inv_result, (0.82, 0.86), "gold")],
+                img.size, ninja.rates)
+            self._show_scan_results(specs, unrec, totals,
+                                    "Stash scan", "\n".join(lines))
+        except Exception as e:  # noqa: BLE001 - panel must never hang
+            self.show("Stash scan error",
+                      f"Something went wrong: {e}\n"
+                      "Try again; if it repeats, restart the overlay.",
+                      auto_hide=True)
+        finally:
+            self._stash_scanning = False
+
+    # --------------------------------------------------------------- panels
+    def _category_panel(self, title: str, categories: list[str], top_n: int = 18):
+        self.show(title, "Loading prices…", near_mouse=False)
+        def worker():
+            try:
+                ninja = self.ninja.prices()
+            except TradeUnavailable as e:
+                self.show(title, f"poe.ninja unavailable: {e}", near_mouse=False)
+                return
+            lines = []
+            for cat in categories:
+                rows = ninja.categories.get(cat, [])[:top_n]
+                if not rows:
+                    continue
+                lines.append(f"— {cat} —")
+                for name, value in rows:
+                    lines.append(f"{name:<38} {format_price(value, ninja.rates):>10}")
+                lines.append("")
+            lines.append(f"League: {self.cfg['league']}  •  1 div = "
+                         f"{ninja.rates.get('chaos', 0):.1f} chaos = "
+                         f"{ninja.rates.get('exalted', 0):.0f} ex")
+            lines.append(f"Prices {price_age_text(ninja.fetched_at)} "
+                         f"({display_hotkey(self.hotkeys['hotkey_refresh_prices'])} to refresh)")
+            self.show(title, "\n".join(lines) or "No data.", near_mouse=False)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def currency_panel(self):
+        self._category_panel("Currency prices", ["Currency", "Fragments"])
+
+    def expedition_panel(self):
+        # NOTE: poe.ninja has no Runeshape-combination endpoint; this shows
+        # the Expedition flux/logbook + rune prices that feed combinations,
+        # most valuable first. See README limitation note.
+        self._category_panel("Expedition prices (verisium, alloys, flux, logbooks)",
+                             ["Verisium", "Expedition", "Runes"], top_n=15)
+
+    def ritual_panel(self):
+        # Ritual tribute rewards are mostly Omens; poe.ninja Ritual category
+        # prices them directly, most valuable first = best tribute picks.
+        self._category_panel("Ritual rewards (omens by value)", ["Ritual"],
+                             top_n=20)
+
+    def abyss_panel(self):
+        # poe.ninja Abyss category: desecration bones (Gnawed/Preserved/
+        # Ancient/Altered), the Gaze jewels, etc., most valuable first.
+        self._category_panel("Abyss prices (bones, gazes by value)",
+                             ["Abyss"], top_n=20)
+
+    def breach_panel(self):
+        # poe.ninja Breach category: catalysts (plain + Refined),
+        # Breachstone, Breach Splinter, most valuable first.
+        self._category_panel("Breach prices (catalysts by value)",
+                             ["Breach"], top_n=30)
+
+    def exchange_panel(self):
+        self.show("Currency exchange", "Loading prices…",
+                  near_mouse=False)
+        def worker():
+            try:
+                ninja = self.ninja.prices()
+            except TradeUnavailable as e:
+                self.show("Currency exchange",
+                          f"poe.ninja unavailable: {e}", near_mouse=False)
+                return
+            self.show("Currency exchange helper",
+                      "\n".join(exchange_lines(ninja, self.hotkeys)),
+                      near_mouse=False,
+                      actions=[("Refresh prices", self.refresh_prices)])
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh_prices(self):
+        """Ctrl+Shift+R: force poe.ninja revalidation (ETag; max
+        once/min). Shows a small confirmation panel."""
+        def worker():
+            try:
+                ninja, did = self.ninja.refresh()
+            except TradeUnavailable as e:
+                self.show("Prices", f"Refresh failed: {e}",
+                          near_mouse=False)
+                return
+            self.trade.rates = ninja.rates
+            self._name_index = (ninja.fetched_at,
+                                build_name_index(ninja.categories))
+            note = ("Revalidated with poe.ninja." if did else
+                    "Already refreshed <1 min ago — poe.ninja data "
+                    "only changes ~hourly upstream.")
+            self.show("Prices refreshed",
+                      f"{note}\nPrices {price_age_text(ninja.fetched_at)}"
+                      f"  •  1 div = {ninja.rates.get('chaos', 0):.1f} "
+                      f"chaos = {ninja.rates.get('exalted', 0):.0f} ex",
+                      near_mouse=False)
+            print(f"[prices] manual refresh did_fetch={did} "
+                  f"age={price_age_text(ninja.fetched_at)}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def loot_new_map(self):
+        closed = self.loot.new_map()
+        rates = self.trade.rates or {}
+        print(f"[loot] map #{closed['map']} closed: "
+              f"{closed['items']} items, "
+              f"{format_price(closed['divine'], rates)} in "
+              f"{_fmt_duration(closed['seconds'])}; "
+              f"now on map #{self.loot.current_map}")
+        self.loot_panel()
+
+    def loot_reset(self):
+        self.loot.reset()
+        self.loot_panel()
+
+    def loot_panel(self):
+        rates = self.trade.rates
+        if not rates:
+            try:
+                rates = self.ninja.prices().rates
+            except TradeUnavailable:
+                rates = {}
+        lines = loot_lines(self.loot, rates, hotkeys=self.hotkeys)
+        lines.append(f"Prices {self.ninja.age_text()} "
+                     f"({display_hotkey(self.hotkeys['hotkey_refresh_prices'])} to refresh)")
+        self.show("Loot session (per map)", "\n".join(lines),
+                  near_mouse=False,
+                  actions=[(f"New map ({display_hotkey(self.hotkeys['hotkey_loot_new_map'])})", self.loot_new_map),
+                           ("Reset session", self.loot_reset)])
+
+    # ---------------------------------------------------------- keybinds
+    def _close_btn_text(self):
+        combo = self.hotkeys.get("hotkey_hide", "esc")
+        return f"Close ({display_hotkey(combo)})" if combo else "Close"
+
+    def _action_handlers(self):
+        return {
+            "hotkey_price_check": self.price_check,
+            "hotkey_scan": self.scan_screen,
+            "hotkey_stash_scan": self.stash_scan,
+            "hotkey_exchange": self.exchange_panel,
+            "hotkey_currency": self.currency_panel,
+            "hotkey_expedition": self.expedition_panel,
+            "hotkey_ritual": self.ritual_panel,
+            "hotkey_abyss": self.abyss_panel,
+            "hotkey_breach": self.breach_panel,
+            "hotkey_loot": self.loot_panel,
+            "hotkey_loot_new_map": self.loot_new_map,
+            "hotkey_refresh_prices": self.refresh_prices,
+            "hotkey_hide": self.hide,
+            "hotkey_settings": self.settings_panel,
+        }
+
+    def _register_hotkeys(self):
+        """(Re)register all global hotkeys from self.hotkeys.
+
+        A combo the keyboard library rejects is reported and
+        skipped — one bad bind never stops the rest."""
+        for handle in self._hotkey_handles.values():
+            try:
+                keyboard.remove_hotkey(handle)
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+        self._hotkey_handles = {}
+        handlers = self._action_handlers()
+        for config_key, label in HOTKEY_ACTIONS:
+            combo = self.hotkeys.get(config_key, "")
+            if not combo:
+                continue
+            fn = handlers[config_key]
+            try:
+                # Guard: while the editor captures a combo, global
+                # hotkeys must not fire the old actions.
+                self._hotkey_handles[config_key] = keyboard.add_hotkey(
+                    combo, lambda fn=fn: self._capture_key is None
+                    and self.root.after(0, fn))
+            except Exception as e:  # noqa: BLE001 - report, keep going
+                print(f"[keybinds] {label}: could not register "
+                      f"{display_hotkey(combo)} ({e!r})")
+
+    def apply_hotkeys(self, new_hotkeys: dict, save: bool = True):
+        """Apply binds live + persist to config.json."""
+        self.hotkeys = dict(new_hotkeys)
+        self.cfg.update(self.hotkeys)
+        self._register_hotkeys()
+        try:
+            self.close_btn.config(text=self._close_btn_text())
+        except Exception:  # noqa: BLE001 - window not built yet
+            pass
+        if save:
+            try:
+                save_hotkeys(self.hotkeys)
+            except OSError as e:
+                print(f"[keybinds] could not save config.json: {e!r}")
+        self._refresh_settings_buttons()
+
+    def settings_panel(self):
+        """Keybind editor: click an action, press the new combo.
+
+        Applies live and saves to config.json. Delete/Backspace
+        while capturing unbinds; Esc cancels (except when rebinding
+        Hide itself, where Esc assigns Esc). Duplicates are
+        rejected; known EE2/Windows clashes warn but still bind."""
+        self._disarm_auto_hide()
+        self.labels.hide()
+        if self._settings_win is not None:
+            try:
+                self._settings_win.deiconify()
+                self._settings_win.lift()
+                self._settings_win.focus_force()
+                self._refresh_settings_buttons()
+                return
+            except Exception:  # noqa: BLE001 - window was destroyed
+                self._settings_win = None
+        win = tk.Toplevel(self.root)
+        self._settings_win = win
+        win.title("Exalt Eye — Keybind settings")
+        win.attributes("-topmost", True)
+        win.configure(bg=self.BG)
+        win.resizable(False, False)
+        tk.Label(win, text="Exalt Eye — Keybind settings", bg=self.BG,
+                 fg=self.ACCENT, font=("Segoe UI", 13, "bold"),
+                 anchor="w").pack(fill="x", padx=12, pady=(10, 2))
+        tk.Label(win, text="Click an action, then press the new key "
+                           "combination. Applies immediately and "
+                           "saves to config.json.\nDelete unbinds, "
+                           "Esc cancels capture.",
+                 bg=self.BG, fg=self.MUTED, justify="left",
+                 anchor="w").pack(fill="x", padx=12, pady=(0, 8))
+        self._settings_buttons = {}
+        for config_key, label in HOTKEY_ACTIONS:
+            row = tk.Frame(win, bg=self.BG)
+            row.pack(fill="x", padx=12, pady=1)
+            tk.Label(row, text=label, bg=self.BG, fg=self.FG,
+                     width=34, anchor="w").pack(side="left")
+            btn = tk.Button(
+                row, width=18, bg="#2a2118", fg=self.ACCENT,
+                relief="flat",
+                command=lambda k=config_key: self._start_capture(k))
+            btn.pack(side="right")
+            self._settings_buttons[config_key] = btn
+        self._settings_status = tk.Label(
+            win, text="", bg=self.BG, fg=self.MUTED, justify="left",
+            anchor="w", wraplength=460)
+        self._settings_status.pack(fill="x", padx=12, pady=(8, 4))
+        btn_row = tk.Frame(win, bg=self.BG)
+        btn_row.pack(fill="x", padx=12, pady=(2, 10))
+        tk.Button(btn_row, text="Reset defaults",
+                  command=self._reset_hotkeys, bg="#2a2118",
+                  fg=self.FG, relief="flat", padx=8).pack(side="left")
+        tk.Button(btn_row, text="Close", command=self._close_settings,
+                  bg="#2a2118", fg=self.FG, relief="flat",
+                  padx=8).pack(side="right")
+        tk.Label(win, text="Alpha — bug reports & ideas: "
+                           "exalteye@muse.ai\n(include a screenshot, "
+                           "your resolution, and what happened)",
+                 bg=self.BG, fg=self.MUTED, justify="left",
+                 anchor="w").pack(fill="x", padx=12, pady=(0, 10))
+        win.bind("<KeyPress>", self._capture_keypress)
+        win.protocol("WM_DELETE_WINDOW", self._close_settings)
+        self._refresh_settings_buttons()
+        win.update_idletasks()
+        x = max((win.winfo_screenwidth() - win.winfo_width()) // 2, 0)
+        y = max((win.winfo_screenheight() - win.winfo_height()) // 3, 0)
+        win.geometry(f"+{x}+{y}")
+        win.focus_force()
+
+    def _close_settings(self):
+        self._capture_key = None
+        if self._settings_win is not None:
+            try:
+                self._settings_win.destroy()
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+            self._settings_win = None
+
+    def _refresh_settings_buttons(self):
+        for config_key, btn in self._settings_buttons.items():
+            try:
+                if config_key == self._capture_key:
+                    btn.config(text="Press keys…", fg=self.GOOD)
+                else:
+                    btn.config(
+                        text=display_hotkey(
+                            self.hotkeys.get(config_key, "")),
+                        fg=self.ACCENT)
+            except Exception:  # noqa: BLE001 - window closing
+                pass
+
+    def _settings_note(self, text):
+        if self._settings_status is not None:
+            try:
+                self._settings_status.config(text=text)
+            except Exception:  # noqa: BLE001 - window closing
+                pass
+
+    def _start_capture(self, config_key):
+        self._capture_key = config_key
+        label = dict(HOTKEY_ACTIONS)[config_key]
+        self._settings_note(f"Press the new combination for "
+                            f"“{label}” (Delete unbinds, Esc cancels).")
+        self._refresh_settings_buttons()
+        if self._settings_win is not None:
+            self._settings_win.focus_force()
+
+    def _capture_keypress(self, event):
+        if self._capture_key is None:
+            return
+        config_key = self._capture_key
+        sym = (event.keysym or "").lower()
+        if sym == "escape" and config_key != "hotkey_hide":
+            self._capture_key = None
+            self._settings_note("Capture cancelled.")
+            self._refresh_settings_buttons()
+            return "break"
+        if sym in ("delete", "backspace"):
+            combo = ""
+        else:
+            combo = combo_from_tk_event(event.keysym, event.state)
+            if combo is None:
+                return "break"  # bare modifier — keep waiting
+        label = dict(HOTKEY_ACTIONS)[config_key]
+        dup = find_duplicate(self.hotkeys, config_key, combo)
+        if dup:
+            self._settings_note(
+                f"{display_hotkey(combo)} is already bound to "
+                f"“{dup}” — pick another combination.")
+            return "break"  # stay in capture mode
+        self._capture_key = None
+        new = dict(self.hotkeys)
+        new[config_key] = combo
+        self.apply_hotkeys(new)
+        warns = hotkey_warnings(combo, config_key)
+        note = f"{label}: {display_hotkey(combo)} (saved)."
+        if warns:
+            note += "\n⚠ " + "\n⚠ ".join(warns)
+        self._settings_note(note)
+        print(f"[keybinds] {label} -> {display_hotkey(combo)}")
+        return "break"
+
+    def _reset_hotkeys(self):
+        self._capture_key = None
+        self.apply_hotkeys(dict(HOTKEY_DEFAULTS))
+        self._settings_note("Keybinds reset to defaults (saved).")
+        print("[keybinds] reset to defaults")
+
+    # ----------------------------------------------------------------- run
+    def run(self):
+        for problem in self._hotkey_problems:
+            print(f"[keybinds] {problem}")
+        self._register_hotkeys()
+        print(f"Exalt Eye running — league: {self.cfg['league']}")
+        for config_key, label in HOTKEY_ACTIONS:
+            print(f"  {display_hotkey(self.hotkeys.get(config_key, '')):<16} {label}")
+            for warn in hotkey_warnings(
+                    self.hotkeys.get(config_key, ""), config_key):
+                print(f"      ⚠ {warn}")
+        timeout, hide_on_click = auto_hide_settings(self.cfg)
+        bits = []
+        if hide_on_click:
+            bits.append("click")
+        if timeout > 0:
+            bits.append(f"{timeout:g}s timeout")
+        print("  Scan results also hide on "
+              + (" + ".join(bits) if bits else "the Hide keybind")
+              + ". Ctrl+C in this console quits.")
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    Overlay(load_config()).run()

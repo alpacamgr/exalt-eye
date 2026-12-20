@@ -1,0 +1,540 @@
+"""One-shot screen scan: screenshot -> OCR -> match item names -> prices.
+
+Pierre's request: press Ctrl+F once, scan what's on screen, price-check
+everything found. No constant screenshots, no background OCR loop — one
+screenshot per keypress, taken only when he asks.
+
+HONEST LIMITATION: OCR reads visible TEXT only, so this pass finds
+items where names are written on screen — trade window, item
+tooltips, currency-exchange listings. Reward windows (Ritual
+Favours, Expedition) show bare icons with names only on hover;
+Ctrl+F covers those with a second pass on the same screenshot:
+stash_scan.scan_reward_window icon-matches the reward grid and the
+overlay draws price labels on the icons (best pick starred).
+
+Pipeline:
+1. PIL.ImageGrab.grab() — one screenshot of the primary monitor.
+   (Pillow: already the standard imaging lib, and ImageGrab needs no
+   extra native tooling on Windows.)
+2. OCR — Windows built-in engine (Windows.Media.Ocr) via the pywinrt
+   split packages (winrt-windows-media-ocr etc.; the old monolithic
+   `winsdk` package has no wheels past Python 3.12), so no separate
+   Tesseract install. Falls back to pytesseract if the winrt packages
+   are unavailable; clear error if neither works.
+   Windows OCR rejects images over ~2600 px on a side, and Pierre's
+   ultrawide is 3440 wide, so wide screenshots are split into overlapping
+   tiles and OCR'd tile by tile (duplicate lines are deduped downstream).
+3. match_lines() — fuzzy-match OCR lines against known poe.ninja item
+   names: exact substring first (longest name wins), then difflib
+   SequenceMatcher >= threshold for OCR misreads. Pure function, unit
+   tested in tests/test_scan_match.py.
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import re
+import threading
+from difflib import SequenceMatcher
+
+# Windows.Media.Ocr hard limit is 2600 px per side; stay safely under it.
+OCR_MAX_SIDE = 2400
+TILE_OVERLAP = 128  # px overlap so names crossing a tile edge still read
+OCR_TIMEOUT_SECONDS = 15  # per tile; a hung OCR must never hang the panel
+
+# Process-level OCR diagnostics state: log engine/path once, remember
+# which bitmap path actually returns words, and never retry a missing
+# pytesseract. Without this, one stash scan printed ~200 lines of
+# per-attempt OCR logs (Pierre's console, 2026-12-19).
+_ocr_engine_logged = False
+_ocr_working_path: str | None = None  # e.g. "raw BGRA8"
+_pytesseract_missing = False
+
+
+class ScanUnavailable(Exception):
+    """Screenshot/OCR couldn't run; message is shown to the user as-is."""
+
+
+# --------------------------------------------------------------------------
+# Text matching (pure logic — no screenshot/OCR, unit-testable anywhere)
+# --------------------------------------------------------------------------
+
+_COUNT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:x\s*(\d{1,4})|(\d{1,4})\s*x)(?![a-z0-9])", re.I)
+_NON_WORD_RE = re.compile(r"[^a-z0-9 ]+")
+
+
+def _normalize(text: str) -> str:
+    """Lowercase, drop punctuation/apostrophes, collapse spaces.
+
+    Apostrophes matter: poe.ninja slug names lose them ("Tecrods Gaze")
+    while OCR reads the real in-game text ("Tecrod's Gaze").
+    """
+    text = text.lower().replace("'", "").replace("’", "")
+    text = _NON_WORD_RE.sub(" ", text)
+    return " ".join(text.split())
+
+
+def build_name_index(categories: dict) -> dict:
+    """{display name: divine value} from NinjaPrices.categories.
+
+    Duplicate names (unique variants) keep the cheapest value, matching
+    NinjaPrices.by_name behaviour.
+    """
+    index: dict[str, float] = {}
+    for rows in categories.values():
+        for name, value in rows:
+            if name not in index or value < index[name]:
+                index[name] = value
+    return index
+
+
+def _extract_count(line: str) -> tuple[str, int]:
+    """Pull a stack count like 'x3' / '3x' out of a line (best effort)."""
+    m = _COUNT_RE.search(line)
+    if not m:
+        return line, 1
+    count = int(m.group(1) or m.group(2))
+    cleaned = (line[:m.start()] + " " + line[m.end():]).strip()
+    return cleaned, max(count, 1)
+
+
+_MATCH_INDEX_CACHE: dict = {}
+
+
+def _normalized_name_index(name_index: dict):
+    """(norm_names, by_first_word), cached per name_index object.
+
+    The overlay reuses one name index per poe.ninja fetch; rebuilding
+    the normalized structures cost a full pass over ~1100 names on
+    every Ctrl+F. Cache holds a reference to the source dict so its
+    id can't be reused by a different index while cached."""
+    hit = _MATCH_INDEX_CACHE.get(id(name_index))
+    if hit is not None and hit[0] is name_index:
+        return hit[1], hit[2]
+    # Pre-normalize names once; skip names too short to match safely.
+    norm_names = []
+    for name, value in name_index.items():
+        norm = _normalize(name)
+        if len(norm) >= 4:
+            norm_names.append((norm, name, value))
+    # Longest first so "Greater Exalted Orb" beats "Exalted Orb" when
+    # both are substrings of the same line.
+    norm_names.sort(key=lambda t: -len(t[0]))
+    # First-word index: a substring hit's first word must appear in the
+    # line, so per line we only test a handful of candidates instead of
+    # every known item (557+ names x every OCR line was ~2ms/line).
+    by_first_word: dict[str, list] = {}
+    for entry in norm_names:
+        by_first_word.setdefault(entry[0].split(" ", 1)[0], []).append(entry)
+    _MATCH_INDEX_CACHE.clear()
+    _MATCH_INDEX_CACHE[id(name_index)] = (name_index, norm_names,
+                                          by_first_word)
+    return norm_names, by_first_word
+
+
+def match_lines(lines: list[str], name_index: dict,
+                threshold: float = 0.82) -> list[dict]:
+    """Match OCR lines against known item names.
+
+    Returns [{name, count, unit_value, total}] sorted by total value
+    descending, deduplicated by item (largest count seen wins).
+    """
+    norm_names, by_first_word = _normalized_name_index(name_index)
+
+    found: dict[str, dict] = {}
+    for raw in lines:
+        if not raw or len(raw.strip()) < 4:
+            continue
+        cleaned, count = _extract_count(raw.strip())
+        norm_line = _normalize(cleaned)
+        if len(norm_line) < 4:
+            continue
+
+        hit = None  # (display_name, unit_value)
+        # 1) Exact substring (word-boundary padded) — the common case for
+        #    reward/trade windows where the name sits inside a longer line.
+        padded = f" {norm_line} "
+        candidates = [e for w in set(norm_line.split())
+                      for e in by_first_word.get(w, ())]
+        candidates.sort(key=lambda t: -len(t[0]))
+        for norm_name, name, value in candidates:
+            if f" {norm_name} " in padded:
+                hit = (name, value)
+                break
+        # 2) Fuzzy whole-line match for OCR misreads ("Divine 0rb").
+        #    Length prune first: ratio <= 2*min/(len sum), so names far
+        #    from the line length can never reach the threshold.
+        if hit is None:
+            best_ratio, best = threshold, None
+            llen = len(norm_line)
+            # OCR returns single words; fuzzy-matching one word
+            # against every multi-word item name is pure waste
+            # (ratio can never clear 0.82 for a 1-word line vs a
+            # 2+-word name unless the word dominates the name, and
+            # exact-substring above already caught real sightings).
+            # Single-word lines only fuzzy-match single-word names.
+            _pool = norm_names if " " in norm_line else \
+                [e for e in norm_names if " " not in e[0]]
+            for norm_name, name, value in _pool:
+                nlen = len(norm_name)
+                if 2 * min(llen, nlen) < best_ratio * (llen + nlen):
+                    continue
+                sm = SequenceMatcher(None, norm_line, norm_name)
+                if sm.quick_ratio() < best_ratio:
+                    continue
+                ratio = sm.ratio()
+                if ratio >= best_ratio:
+                    best_ratio, best = ratio, (name, value)
+            hit = best
+        if hit is None:
+            continue
+
+        name, value = hit
+        prev = found.get(name)
+        if prev is None or count > prev["count"]:
+            found[name] = {"name": name, "count": count,
+                           "unit_value": value, "total": value * count}
+    return sorted(found.values(), key=lambda r: -r["total"])
+
+
+# --------------------------------------------------------------------------
+# Screenshot + OCR (Windows; imported lazily so matching stays portable)
+# --------------------------------------------------------------------------
+
+def capture_screen():
+    """One screenshot of the primary monitor (PIL Image, RGB)."""
+    try:
+        from PIL import ImageGrab
+    except ImportError as e:
+        raise ScanUnavailable(
+            "Pillow is not installed (needed for the screenshot).\n"
+            "Run:  pip install -r requirements.txt") from e
+    try:
+        img = ImageGrab.grab()  # primary monitor only
+    except Exception as e:  # noqa: BLE001 - surface any grab failure
+        raise ScanUnavailable(f"Screenshot failed: {e}") from e
+    if img is None:
+        raise ScanUnavailable("Screenshot returned nothing — is the game "
+                              "in exclusive fullscreen? Use Windowed "
+                              "Fullscreen / Borderless.")
+    return img.convert("RGB")
+
+
+def _tiles(img) -> list[tuple]:
+    """Split into overlapping tiles under the OCR limit: [(tile, x, y)]."""
+    w, h = img.size
+    if w <= OCR_MAX_SIDE and h <= OCR_MAX_SIDE:
+        return [(img, 0, 0)]
+    tiles = []
+    step = OCR_MAX_SIDE - TILE_OVERLAP
+    for x in range(0, max(w - TILE_OVERLAP, 1), step):
+        for y in range(0, max(h - TILE_OVERLAP, 1), step):
+            tiles.append((img.crop((x, y, min(x + OCR_MAX_SIDE, w),
+                                    min(y + OCR_MAX_SIDE, h))), x, y))
+            if y + OCR_MAX_SIDE >= h:
+                break
+        if x + OCR_MAX_SIDE >= w:
+            break
+    return tiles
+
+
+def _raw_pixels(img, gray: bool = False) -> bytes:
+    """PIL image -> raw BGRA8 (or Gray8) bytes, alpha forced opaque.
+
+    Feeding OcrEngine raw pixels via SoftwareBitmap.create_copy_from_buffer
+    bypasses the InMemoryRandomAccessStream + BitmapDecoder pipeline
+    entirely. That pipeline returned 0 words with no exception on
+    Pierre's PC (2026-12-19, perfect ocr_debug.png sheet, en-US engine)
+    — likely a blank/alpha-zero bitmap out of the decoder. Raw pixels
+    are what the known-good implementations (Rust windows crate, C#
+    samples) hand the engine."""
+    if gray:
+        return img.convert("L").tobytes()
+    r, g, b = img.convert("RGB").split()
+    from PIL import Image
+    alpha = Image.new("L", img.size, 255)
+    return Image.merge("RGBA", (b, g, r, alpha)).tobytes()
+
+
+async def _ocr_tile_winrt(img) -> list[tuple]:
+    """OCR one PIL image via Windows.Media.Ocr (pywinrt projection).
+
+    Returns [(text, x, y, w, h)] per word (bounding rect in image px).
+    Tries raw-pixel bitmaps first (BGRA8, then Gray8), then the old
+    stream+decoder path — but only until one path returns words;
+    after that, only the known-good path runs and logging collapses
+    to a one-time summary (per-attempt logs flooded the console)."""
+    from winrt.windows.graphics.imaging import (BitmapAlphaMode,
+                                                BitmapDecoder,
+                                                BitmapPixelFormat,
+                                                SoftwareBitmap)
+    from winrt.windows.media.ocr import OcrEngine
+    from winrt.windows.storage.streams import (DataWriter,
+                                               InMemoryRandomAccessStream)
+
+    def _create_engine():
+        """OcrEngine with language fallbacks; logged once per process."""
+        global _ocr_engine_logged
+        engine = OcrEngine.try_create_from_user_profile_languages()
+        if engine is not None:
+            if not _ocr_engine_logged:
+                _ocr_engine_logged = True
+                print("[ocr] engine: user profile languages "
+                      f"({engine.recognizer_language.language_tag})")
+            return engine
+        if not _ocr_engine_logged:
+            print("[ocr] user-profile OCR engine unavailable; "
+                  "trying explicit languages")
+        from winrt.windows.globalization import Language
+        for tag in ("en-US", "en", "fr-CA", "fr"):
+            try:
+                engine = OcrEngine.try_create_from_language(Language(tag))
+            except Exception as e:  # noqa: BLE001 - try next language
+                if not _ocr_engine_logged:
+                    print(f"[ocr] try_create_from_language({tag}) "
+                          f"failed: {e!r}")
+                engine = None
+            if engine is not None:
+                if not _ocr_engine_logged:
+                    _ocr_engine_logged = True
+                    print(f"[ocr] engine: {tag}")
+                return engine
+        try:
+            available = list(OcrEngine.available_recognizer_languages)
+        except Exception as e:  # noqa: BLE001
+            if not _ocr_engine_logged:
+                print(f"[ocr] listing recognizer languages failed: {e!r}")
+            available = []
+        if not _ocr_engine_logged:
+            print("[ocr] available recognizer languages: "
+                  f"{[lang.language_tag for lang in available]}")
+        for lang in available:
+            engine = OcrEngine.try_create_from_language(lang)
+            if engine is not None:
+                if not _ocr_engine_logged:
+                    _ocr_engine_logged = True
+                    print(f"[ocr] engine: {lang.language_tag} (fallback)")
+                return engine
+        return None
+
+    def _words(result):
+        # NOTE: OcrLine has NO bounding_rect — geometry lives on each
+        # OcrWord (line.words[].bounding_rect).
+        out = []
+        for line in result.lines:
+            words = list(getattr(line, "words", None) or [])
+            if not words:
+                if line.text and line.text.strip():
+                    out.append((line.text, 0.0, 0.0, 0.0, 0.0))
+                continue
+            for word in words:
+                rect = getattr(word, "bounding_rect", None)
+                if rect is not None:
+                    out.append((word.text, float(rect.x), float(rect.y),
+                                float(rect.width), float(rect.height)))
+                elif word.text and word.text.strip():
+                    out.append((word.text, 0.0, 0.0, 0.0, 0.0))
+        return out
+
+    async def _recognize(engine, bitmap):
+        result = await engine.recognize_async(bitmap)
+        return _words(result)
+
+    async def _run():
+        global _ocr_working_path
+        engine = _create_engine()
+        if engine is None:
+            raise ScanUnavailable(
+                "Windows OCR engine unavailable — no OCR language pack "
+                "installed. Add one in Windows Settings > Time & language > "
+                "Language & region (English), or install Tesseract + "
+                "pytesseract as a fallback.")
+        w, h = img.size
+        tried = []
+        # 1) Raw pixels, alpha ignored (opaque by construction).
+        # Once a path has returned words in this process, use only
+        # that path: a 0-word result then means "nothing readable in
+        # this image", not "try two more bitmap formats + Tesseract"
+        # (that retry storm was most of the console spam).
+        for label, fmt, gray in (
+                ("raw BGRA8", BitmapPixelFormat.BGRA8, False),
+                ("raw Gray8", BitmapPixelFormat.GRAY8, True)):
+            if _ocr_working_path and label != _ocr_working_path:
+                continue
+            tried.append(label)
+            raw = _raw_pixels(img, gray=gray)
+            writer = DataWriter()
+            writer.write_bytes(raw)
+            buffer = writer.detach_buffer()
+            bitmap = SoftwareBitmap.create_copy_from_buffer(
+                buffer, fmt, w, h, BitmapAlphaMode.IGNORE)
+            out = await _recognize(engine, bitmap)
+            if out:
+                if _ocr_working_path is None:
+                    _ocr_working_path = label
+                    print(f"[ocr] winrt OCR ({label}) works: "
+                          f"{len(out)} words on {w}x{h}")
+                return out
+            if _ocr_working_path:
+                return []  # known-good path, image simply unreadable
+        # 2) Old stream+decoder path, diagnostic fallback (only while
+        # no raw path has ever returned words).
+        tried.append("decoder BGRA8")
+        image_bytes = _encode_for_ocr(img, lossless=True)
+        stream = InMemoryRandomAccessStream()
+        writer = DataWriter(stream)
+        writer.write_bytes(image_bytes)
+        await writer.store_async()
+        await writer.flush_async()
+        writer.detach_stream()
+        stream.seek(0)
+        decoder = await BitmapDecoder.create_async(stream)
+        bitmap = await decoder.get_software_bitmap_async(
+            BitmapPixelFormat.BGRA8, BitmapAlphaMode.PREMULTIPLIED)
+        out = await _recognize(engine, bitmap)
+        if out:
+            _ocr_working_path = "decoder BGRA8"
+            print(f"[ocr] winrt OCR (decoder BGRA8) works: "
+                  f"{len(out)} words on {w}x{h}")
+            return out
+        print(f"[ocr] winrt OCR returned 0 words on {w}x{h} "
+              f"(tried {', '.join(tried)})")
+        return []
+
+    return await asyncio.wait_for(_run(), timeout=OCR_TIMEOUT_SECONDS)
+
+
+def _encode_for_ocr(img, lossless: bool = False) -> bytes:
+    """JPEG q92: ~70x faster to encode than PNG at ultrawide tile sizes
+    (measured 18ms vs 1205ms) and BitmapDecoder reads it natively.
+    OCR accuracy at q92 is indistinguishable for printed item names.
+    lossless=True (PNG) for small binarized images like the stash
+    stack-count sheet, where JPEG ringing around digit strokes hurts
+    and the image is small enough that PNG encode is trivial."""
+    buf = io.BytesIO()
+    if lossless:
+        img.save(buf, format="PNG")
+    else:
+        img.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+def _ocr_winrt_boxes(img, lossless: bool = False) -> list[tuple]:
+    """OCR all tiles; tiles run in parallel threads (each with its own
+    asyncio loop + winrt objects). Single-tile images skip the pool."""
+    tiles = _tiles(img)
+    if len(tiles) == 1:
+        return asyncio.run(_ocr_tile_winrt(tiles[0][0]))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(4, len(tiles))) as pool:
+        futures = [pool.submit(
+            lambda t=tile: asyncio.run(
+                _ocr_tile_winrt(t)))
+            for tile, _x, _y in tiles]
+        boxes: list[tuple] = []
+        for (_tile, ox, oy), fut in zip(tiles, futures):
+            for text, bx, by, bw, bh in fut.result(
+                    timeout=OCR_TIMEOUT_SECONDS + 10):
+                boxes.append((text, bx + ox, by + oy, bw, bh))
+        return boxes
+
+
+def _ocr_pytesseract_boxes(img) -> list[tuple]:
+    import pytesseract  # raises ImportError if absent
+    data = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
+    boxes = []
+    for i, text in enumerate(data.get("text", [])):
+        if text and text.strip():
+            boxes.append((text, float(data["left"][i]), float(data["top"][i]),
+                          float(data["width"][i]), float(data["height"][i])))
+    return boxes
+
+
+def ocr_image_boxes(img, timeout: float = OCR_TIMEOUT_SECONDS + 10,
+                    lossless: bool = False) -> list[tuple]:
+    """OCR an image -> [(text, x, y, w, h)] lines with bounding boxes.
+
+    Hard time-boxed in a daemon thread: even if a winrt await ignores
+    cancellation, the caller gets a ScanUnavailable after `timeout`
+    instead of hanging forever (the panel must never stick).
+    Raises ScanUnavailable with install instructions if no backend works.
+    """
+    result: dict = {}
+
+    def _work():
+        global _pytesseract_missing
+        errors = []
+        try:
+            boxes = _ocr_winrt_boxes(img, lossless)
+            if boxes:
+                result["boxes"] = boxes
+                return
+            # 0 words: fall through to pytesseract only if it might
+            # exist — once it's known missing, return [] quietly
+            # (the caller logs its own per-pass summary).
+            errors.append("Windows OCR returned 0 words")
+            if _pytesseract_missing:
+                result["boxes"] = []
+                return
+        except ImportError as e:
+            print(f"[ocr] winrt import failed: {e!r}")
+            errors.append("winrt OCR packages not installed")
+        except Exception as e:  # noqa: BLE001 - try fallback, report both
+            # NEVER silent: a swallowed OCR error here is exactly how
+            # every stack count stayed 1 with a perfect ocr_debug.png.
+            print(f"[ocr] Windows OCR failed: {e!r}")
+            errors.append(f"Windows OCR failed: {e}")
+        if _pytesseract_missing:
+            errors.append("pytesseract not installed")
+        else:
+            try:
+                boxes = _ocr_pytesseract_boxes(img)
+                if boxes:
+                    print(f"[ocr] pytesseract returned {len(boxes)} words")
+                result["boxes"] = boxes
+                return
+            except ImportError:
+                _pytesseract_missing = True
+                errors.append("pytesseract not installed")
+                print("[ocr] pytesseract not installed (won't retry). "
+                      "Last-resort fix: install Tesseract from "
+                      "https://github.com/UB-Mannheim/tesseract/wiki "
+                      "then: pip install pytesseract")
+            except Exception as e:  # noqa: BLE001 - Tesseract binary missing
+                _pytesseract_missing = True
+                errors.append(f"pytesseract failed: {e}")
+                print(f"[ocr] pytesseract unavailable: {e!r} "
+                      "(won't retry). If the Tesseract binary is "
+                      "missing, install it from "
+                      "https://github.com/UB-Mannheim/tesseract/wiki")
+        if errors and errors[0].endswith("0 words"):
+            result["boxes"] = []
+            return
+        result["error"] = ScanUnavailable(
+            "No OCR engine available (" + "; ".join(errors) + ").\n"
+            "Fix: run  pip install -r requirements.txt  in the overlay folder\n"
+            "(installs the winrt packages = Windows built-in OCR, no extra\n"
+            "download and no Tesseract needed),\n"
+            "then restart the overlay.")
+
+    worker = threading.Thread(target=_work, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise ScanUnavailable(
+            f"OCR timed out after {timeout:.0f}s — Windows OCR may be "
+            "stuck. Try again; if it persists, restart the overlay.")
+    if "error" in result:
+        raise result["error"]
+    return result.get("boxes", [])
+
+
+def ocr_image(img, lossless: bool = False) -> list[str]:
+    """OCR an already-captured image. Returns raw OCR text words."""
+    return [text for text, *_ in ocr_image_boxes(img, lossless=lossless)]
+
+
+def scan_screen_text() -> list[str]:
+    """One screenshot + OCR (convenience wrapper)."""
+    return ocr_image(capture_screen())
