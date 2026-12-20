@@ -505,19 +505,27 @@ def label_specs(slot_results, rates, highlight_best=False):
     best pick is obvious at a glance."""
     priced = [s for s in slot_results
               if s.get("rect") and s.get("unit_value") is not None]
-    best = max(priced, key=lambda s: s["total"], default=None) \
+    best_idx = max(range(len(priced)),
+                   key=lambda i: priced[i]["total"], default=None) \
         if highlight_best else None
     specs = []
-    for s in priced:
+    for i, s in enumerate(priced):
         total = s["total"]
-        if total >= 1:
+        is_best = i == best_idx and total > 0
+        if highlight_best and not is_best:
+            # Reward/printed: ONLY the starred best pick is gold
+            # (video82: 2.52 div runner-up also gold beside the
+            # 3.03 div star). Other rows keep normal tiers.
+            color = ("#ffffff" if total * rates.get("chaos", 0) >= 1
+                     else "#b8ab90")
+        elif total >= 1:
             color = "#ffd75e"
         elif total * rates.get("chaos", 0) >= 1:
             color = "#ffffff"
         else:
             color = "#b8ab90"
         text = format_price(total, rates)
-        if s is best and total > 0:
+        if is_best:
             text = "★ " + text
             color = "#ffd75e"
         x, y, w, h = s["rect"]
@@ -638,7 +646,8 @@ def merge_scan_matches(ocr_matches, icon_matches):
                     ra, rb = prev.get("rect"), entry.get("rect")
                     if ra and rb and abs(
                             (ra[1] + ra[3] / 2)
-                            - (rb[1] + rb[3] / 2)) > max(24.0, ra[3], rb[3]):
+                            - (rb[1] + rb[3] / 2)) > max(
+                                18.0, 0.6 * min(ra[3], rb[3])):
                         continue  # separate row, keep both
                 if prev["source"] == "name" and source == "icon":
                     pass  # printed row wins; icon must not steal it
@@ -670,6 +679,14 @@ def printed_panel_detected(matches, img_width):
     rights = [m["rect"][0] + m["rect"][2] for m in matches or []
               if m.get("rect") and m["rect"][0] < img_width * 0.32]
     return len(rights) >= 2 and max(rights) - min(rights) <= 200
+
+
+def should_skip_reward_icon(matches, img_width):
+    """Printed panel with >=3 OCR rows: icon geometry is pure
+    delay/false matches (video82: 2-3s geometry, matched=1 false
+    Opportunity, after OCR already had all 6 rows)."""
+    return len(matches or []) >= 3 and \
+        printed_panel_detected(matches, img_width)
 
 
 def should_ocr_retry(ocr_match_count, first_pass_seconds=None,
@@ -733,6 +750,12 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
     printed = [m for m in matches or []
                if m.get("source") == "name" and m.get("rect")
                and m["rect"][0] < limit]
+    if should_skip_reward_icon(printed, img_width):
+        # A priced printed row must never lose its pill to the
+        # right-region bound (grouped OCR rect stretched right);
+        # its anchor is capped at the limit below anyway.
+        printed = [m for m in matches or []
+                   if m.get("source") == "name" and m.get("rect")]
     anchors = {}
     cluster, cluster_max = [], None
     for m in sorted(printed, key=lambda m: m["rect"][0] + m["rect"][2]):
@@ -767,6 +790,10 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
         slots.append(s)
     return slots
 
+
+
+class _SkipIconPass(Exception):
+    pass
 
 
 def classify_smart_scan(stash_slots, inventory_present, img_width,
@@ -1438,6 +1465,8 @@ class Overlay:
         """Scan progress: panel only when show_scan_panel is on.
         Labels-only mode stays silent until results (errors and
         the one-time icon download still use the panel)."""
+        if getattr(self, "_defer_scan_results", False):
+            return
         if self.cfg.get("show_scan_panel", False):
             self.show(title, text)
 
@@ -1451,6 +1480,13 @@ class Overlay:
         if label_timeout_enabled):
         labels-only mode arms the same auto-hide with no panel
         bounds, so any click clears the pills."""
+        if getattr(self, "_defer_scan_results", False):
+            # Smart scan may retry/fall back on the same screenshot:
+            # capture, don't draw intermediate (possibly false)
+            # labels; _smart_worker flushes only the final result.
+            self._pending_scan_results.append(
+                (specs, unrecognized, totals, panel_title, panel_body))
+            return
         if self.cfg.get("show_scan_panel", False):
             self.show(panel_title, panel_body, auto_hide=True)
             # After the panel, so its raise can't bury the labels.
@@ -1630,6 +1666,40 @@ class Overlay:
                                        inventory_slots=len(inv_slots))
             print(f"[smart] mode={mode} stash_slots={len(stash_slots)} "
                   f"inventory={inventory} inv_slots={len(inv_slots)}")
+            # Printed-panel probe BEFORE any stash draw (video82):
+            # Runeshape scenery slots classify "stash" (dense left
+            # grid, inventory closed), stash drew a false 1-label
+            # result, reward retry landed 3s later. A real stash
+            # opens inventory too, so only the inventory-absent
+            # stash signature is suspicious: OCR the left panel
+            # first; >=3 printed rows = reward, stash never runs.
+            printed_matches = None
+            if mode == "stash" and not inventory:
+                try:
+                    printed_matches = self._left_panel_printed_matches(
+                        img, self.ninja.prices())
+                except Exception as e:  # noqa: BLE001 - probe only
+                    print(f"[smart] printed probe failed: {e!r}")
+                    printed_matches = None
+                if should_skip_reward_icon(printed_matches, img.width):
+                    print(f"[smart] printed panel detected before "
+                          f"stash ({len(printed_matches)} rows), "
+                          f"mode=reward")
+                    mode = "reward"
+                else:
+                    printed_matches = None
+            # Suppress intermediate labels until the final pass is
+            # decided (fallback/retry on same screenshot).
+            self._pending_scan_results = []
+            self._defer_scan_results = True
+            def _flush_final():
+                pending = self._pending_scan_results
+                self._pending_scan_results = []
+                self._defer_scan_results = False
+                if pending:
+                    self._show_scan_results(*pending[-1])
+            def _discard_pending():
+                self._pending_scan_results = []
             # Workers return priced-match counts. Empty first pass
             # falls back (existing); SPARSE first pass (1-2 priced
             # despite many probe slots = likely wrong mode) retries
@@ -1643,6 +1713,7 @@ class Overlay:
                 print(f"[smart] mode=inventory priced={priced}")
                 if not priced:
                     print("[smart] inventory pass empty, reward fallback")
+                    _discard_pending()
                     self._scan_worker(img)
             elif mode == "stash":
                 priced = self._stash_worker(img, stash_slots,
@@ -1651,6 +1722,7 @@ class Overlay:
                       f"stash_slots={len(stash_slots)}")
                 if not priced:
                     print("[smart] stash pass empty, reward fallback")
+                    _discard_pending()
                     self._scan_worker(img)
                 elif priced <= 2 and len(stash_slots) >= 12:
                     print("[smart] stash pass sparse, reward retry "
@@ -1660,19 +1732,20 @@ class Overlay:
                     print(f"[smart] reward retry priced={retry} "
                           f"({'kept' if retry >= 3 else 'discarded, stash kept'})")
             else:
-                priced = self._scan_worker(img, report_empty=False)
+                priced = self._scan_worker(
+                    img, report_empty=False,
+                    ocr_matches=printed_matches)
                 print(f"[smart] mode=reward priced={priced} "
                       f"stash_slots={len(stash_slots)}")
                 if not priced and stash_fallback_plausible(
                         stash_slots, img.width, img.height, inventory):
                     print("[smart] reward pass empty, stash fallback")
+                    _discard_pending()
                     self._stash_worker(img, stash_slots)
                 elif not priced:
-                    # Scenery slots only (Runeshape fire/life orb):
-                    # a stash fallback would draw a false total.
-                    # Report empty honestly instead.
                     print("[smart] reward pass empty, no plausible "
                           "stash panel; not falling back")
+                    _discard_pending()
                     self._scan_worker(img, report_empty=True)
                 elif 1 <= priced <= 2 and len(stash_slots) >= 6:
                     print("[smart] reward pass sparse, stash retry "
@@ -1682,17 +1755,42 @@ class Overlay:
                                                min_matches=3)
                     print(f"[smart] stash retry priced={retry} "
                           f"({'kept' if retry >= 3 else 'discarded, reward kept'})")
+            _flush_final()
         except Exception as e:  # noqa: BLE001 - panel must never hang
             self.show("Smart scan error",
                       f"Something went wrong: {e}\n"
                       "Try again; if it repeats, restart the overlay.",
                       auto_hide=True)
         finally:
+            self._defer_scan_results = False
+            self._pending_scan_results = []
             self._scanning = False
             self._stash_scanning = False
 
+    def _left_panel_printed_matches(self, img, ninja):
+        """Left-panel printed rows via both OCR crop variants,
+        merged per-row (video82 probe: threshold 6 hits 0.24s)."""
+        if (self._name_index is None
+                or self._name_index[0] != ninja.fetched_at):
+            self._name_index = (ninja.fetched_at,
+                                build_name_index(ninja.categories))
+        matches = []
+        _t0 = time.monotonic()
+        for variant in ("threshold", "gray"):
+            try:
+                lines = ocr_left_panel_retry_lines(img, variant=variant)
+                matches = merge_ocr_matches(
+                    matches, match_lines(lines, self._name_index[1]))
+                print(f"[ocr] left-panel retry ({variant}): "
+                      f"{len(matches)} printed hits in "
+                      f"{time.monotonic() - _t0:.2f}s")
+            except Exception as e:  # noqa: BLE001
+                print(f"[ocr] left-panel retry ({variant}) "
+                      f"failed: {e!r}")
+        return matches
+
     def _scan_worker(self, img=None, report_empty=True,
-                     min_matches=1):
+                     min_matches=1, ocr_matches=None):
         """Reward/printed pass. Returns True if anything priced."""
         # Whole body guarded: any failure shows in the panel instead of
         # leaving it stuck on "Scanning…" (thread death = silent hang).
@@ -1722,6 +1820,12 @@ class Overlay:
             ocr_hits = threading.Event()
             def run_ocr():
                 _ot0 = time.monotonic()
+                if ocr_matches is not None:
+                    ocr_state["matches"] = ocr_matches
+                    ocr_state["seconds"] = 0.0
+                    if should_skip_reward_icon(ocr_matches, img.width):
+                        ocr_hits.set()
+                    return
                 try:
                     ocr_lines = ocr_image_line_boxes(img)
                     first_seconds = time.monotonic() - _ot0
@@ -1732,10 +1836,8 @@ class Overlay:
                             build_name_index(ninja.categories))
                     ocr_state["matches"] = match_lines(
                         ocr_lines, self._name_index[1])
-                    if ocr_state["matches"]:
-                        # Printed names found: cancel remaining icon
-                        # geometries NOW, before any retry OCR, so
-                        # the retry never extends the icon pass.
+                    if should_skip_reward_icon(
+                            ocr_state["matches"], img.width):
                         ocr_hits.set()
                     if should_ocr_retry(
                             len(ocr_state["matches"]), first_seconds,
@@ -1777,9 +1879,8 @@ class Overlay:
                                 print(f"[ocr] left-panel retry "
                                       f"({_variant}) failed: {e!r}")
                     ocr_state["seconds"] = time.monotonic() - _ot0
-                    if ocr_state["matches"]:
-                        # Printed panel: cancel remaining icon
-                        # geometries (they matched=0 for seconds).
+                    if should_skip_reward_icon(
+                            ocr_state["matches"], img.width):
                         ocr_hits.set()
                 except ScanUnavailable as e:
                     ocr_state["error"] = str(e)
@@ -1788,14 +1889,27 @@ class Overlay:
                     print(f"[scan] OCR pass failed: {e!r}")
             ocr_thread = threading.Thread(target=run_ocr, daemon=True)
             ocr_thread.start()
+            # Printed-panel gate: give OCR a bounded head start so
+            # >=3 printed rows skip reward icon geometry entirely
+            # (video82 first geometry burned 2-3s, matched=1 false).
+            ocr_thread.join(timeout=1.5)
             icon_result, icon_error = None, None
+            if should_skip_reward_icon(ocr_state["matches"],
+                                       img.width):
+                print(f"[timing] reward icon pass skipped "
+                      f"({len(ocr_state['matches'])} printed rows)")
             try:
+                if should_skip_reward_icon(ocr_state["matches"],
+                                           img.width):
+                    raise _SkipIconPass
                 names, matrix, coarse, metas = \
                     self._ensure_templates("Screen scan")
                 icon_result = scan_reward_window(
                     img, names, matrix, ninja.lookup, coarse=coarse,
                     progress=lambda t: self._progress("Screen scan", t),
                     template_meta=metas, cancel_event=ocr_hits)
+            except _SkipIconPass:
+                icon_result, icon_error = None, None
             except (StashScanUnavailable, TradeUnavailable) as e:
                 icon_error = str(e)
             except Exception as e:  # noqa: BLE001 - OCR results still show
@@ -1892,7 +2006,9 @@ class Overlay:
                     unrec = (icon_result["unrecognized_rects"]
                              if self.cfg.get("stash_labels_unrecognized")
                              else [])
-                print(f"[labels] {len(specs)} ctrl+f label specs")
+                print(f"[labels] {len(specs)} ctrl+f label specs "
+                      f"for {len(matches)} priced matches: "
+                      + ", ".join(m["name"] for m in matches))
             if not specs and not self.cfg.get("show_scan_panel", False):
                 # OCR-only hit without positions, or labels off:
                 # one best-pick pill so the scan still answers.
