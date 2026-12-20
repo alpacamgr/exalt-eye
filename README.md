@@ -11,6 +11,7 @@ Free alpha overlay: **Alt+F** prices your entire stash tab + inventory in ~1 sec
 
 Website + download: https://exalteye-poe2.github.io/exalt-eye/
 Instagram: [@exalteye.poe2](https://www.instagram.com/exalteye.poe2)
+Discord: [discord.gg/ZeUa2gASB](https://discord.gg/ZeUa2gASB) — updates, bug reports, ideas
 Support / bug reports: **exalteye@muse.ai**
 
 ---
@@ -343,7 +344,7 @@ tools, which is exactly why the scan is one-shot and user-triggered.
 ## Bug reports, reviews & ideas (alpha)
 
 Exalt Eye is in **alpha** — testers wanted. Send bug reports, reviews
-and feature ideas to **[exalteye@muse.ai](mailto:exalteye@muse.ai)**.
+and feature ideas to **[exalteye@muse.ai](mailto:exalteye@muse.ai)** or in the **[Exalt Eye Discord](https://discord.gg/ZeUa2gASB)** (#bug-reports / #ideas).
 For bugs, please include:
 
 - a **screenshot** showing the problem (the whole game window if possible),
