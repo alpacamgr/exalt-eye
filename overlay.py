@@ -34,7 +34,7 @@ from item_parser import parse_item
 from price_sources import (NinjaClient, RateLimited, TradeClient,
                            TradeUnavailable, format_price, price_age_text)
 from screen_scan import ScanUnavailable, build_name_index, capture_screen, \
-    match_lines, ocr_image_line_boxes
+    match_lines, ocr_image_line_boxes, ocr_left_panel_retry_lines
 from stash_scan import (DEBUG_PATH, StashScanUnavailable,
                         _load_manifest, _manifest_fresh, detect_slots,
                         ensure_icons, grid_from_config,
@@ -604,6 +604,17 @@ def ocr_join_timeout(icon_match_count):
     late OCR left that false pill above/outside the panel
     (image-0991582a Divine Orb), so wait for OCR properly."""
     return 1.2 if icon_match_count >= 3 else None
+
+
+def should_ocr_retry(ocr_match_count, first_pass_seconds):
+    """Left-panel OCR retry gate (video ea91...: second Ctrl+F on
+    the same Runeshape panel found nothing — full-screen OCR
+    intermittently drops the small row text). Retry only when the
+    first pass found no printed names AND was fast (Pierre's logs:
+    0.31-0.42s); a slow first pass means a struggling machine, don't
+    pile on. The retry itself is one bounded crop OCR running in
+    parallel with the icon pass."""
+    return ocr_match_count == 0 and (first_pass_seconds or 0) <= 2.5
 
 
 def use_icon_result(ocr_match_count, icon_match_count):
@@ -1453,7 +1464,7 @@ class Overlay:
                 _ot0 = time.monotonic()
                 try:
                     ocr_lines = ocr_image_line_boxes(img)
-                    ocr_state["seconds"] = time.monotonic() - _ot0
+                    first_seconds = time.monotonic() - _ot0
                     if (self._name_index is None
                             or self._name_index[0] != ninja.fetched_at):
                         self._name_index = (
@@ -1461,6 +1472,26 @@ class Overlay:
                             build_name_index(ninja.categories))
                     ocr_state["matches"] = match_lines(
                         ocr_lines, self._name_index[1])
+                    if should_ocr_retry(len(ocr_state["matches"]),
+                                        first_seconds):
+                        # Full-screen OCR intermittently drops small
+                        # printed rows (Runeshape Divine Orb, video
+                        # ea91...): one bounded retry on the
+                        # upscaled/thresholded left-panel crop.
+                        _rt0 = time.monotonic()
+                        try:
+                            retry_lines = ocr_left_panel_retry_lines(img)
+                            ocr_state["matches"] = match_lines(
+                                retry_lines, self._name_index[1])
+                            print(f"[ocr] left-panel retry: "
+                                  f"{len(ocr_state['matches'])} printed "
+                                  f"hits in "
+                                  f"{time.monotonic() - _rt0:.2f}s")
+                        except Exception as e:  # noqa: BLE001
+                            # Retry is best-effort; first-pass result
+                            # (no hits) and the icon pass still stand.
+                            print(f"[ocr] left-panel retry failed: {e!r}")
+                    ocr_state["seconds"] = time.monotonic() - _ot0
                     if ocr_state["matches"]:
                         # Printed panel: cancel remaining icon
                         # geometries (they matched=0 for seconds).

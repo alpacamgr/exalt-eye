@@ -584,6 +584,93 @@ def ocr_image_line_boxes(img, lossless: bool = False) -> list[tuple]:
     return group_ocr_boxes(ocr_image_boxes(img, lossless=lossless))
 
 
+# Left-panel OCR retry (2026-12-20, video ea91...): the full-screen
+# pass intermittently drops the small Runeshape row text entirely —
+# first Ctrl+F priced "1x Divine Orb", second said Nothing priced
+# found, same panel. When (and only when) the first pass finds no
+# printed item names, re-OCR just the left panel area, upscaled 2x
+# and thresholded to black-on-white: bigger, cleaner glyphs are far
+# more reliable for Windows OCR than the full ultrawide frame.
+# Bounded: one extra OCR of a ~1/3-width crop, hard 4s timeout, and
+# the caller skips it if the first pass was already slow. It runs in
+# parallel with the icon pass, so reward windows (no printed names)
+# don't pay for it in wall time.
+RETRY_LEFT_FRACTION = 0.32   # panel ends ~23% across at 3440 wide
+RETRY_TOP_FRACTION = 0.03
+RETRY_BOTTOM_FRACTION = 0.78
+RETRY_TIMEOUT_SECONDS = 4.0
+
+
+def left_panel_retry_image(img):
+    """(enhanced_crop, origin_x, origin_y, scale) for the OCR retry.
+
+    Crop the left panel region, upscale (2x, capped so no side
+    exceeds the Windows OCR limit), grayscale + autocontrast +
+    threshold to black text on white. Polarity follows the crop:
+    a dark UI panel (light text) is inverted after thresholding so
+    OCR always sees dark-on-light."""
+    from PIL import Image, ImageOps
+    w, h = img.size
+    x1 = max(1, int(w * RETRY_LEFT_FRACTION))
+    y0 = int(h * RETRY_TOP_FRACTION)
+    y1 = max(y0 + 1, int(h * RETRY_BOTTOM_FRACTION))
+    crop = img.crop((0, y0, x1, y1)).convert("L")
+    scale = min(2.0, OCR_MAX_SIDE / max(crop.width, crop.height))
+    if scale > 1.01:
+        crop = crop.resize((round(crop.width * scale),
+                            round(crop.height * scale)),
+                           Image.LANCZOS)
+    else:
+        scale = 1.0
+    # Otsu threshold, NOT a fixed level: the parchment panel sits at
+    # gray ~100 (row strip up to ~190, text ~50), so a fixed 170
+    # threshold turned the whole row into a black bar with white
+    # text (verified on Pierre's screenshot). Otsu lands ~71 there:
+    # panel white, "1x Divine Orb" crisp black. No autocontrast —
+    # it stretches parchment texture into noise.
+    hist = crop.histogram()
+    total = sum(hist) or 1
+    sum_all = sum(i * n for i, n in enumerate(hist))
+    weight_bg = sum_bg = 0
+    best_var, thresh = -1.0, 127
+    for i, n in enumerate(hist):
+        weight_bg += n
+        if weight_bg == 0 or weight_bg == total:
+            continue
+        sum_bg += i * n
+        mean_bg = sum_bg / weight_bg
+        mean_fg = (sum_all - sum_bg) / (total - weight_bg)
+        var = weight_bg * (total - weight_bg) * (mean_bg - mean_fg) ** 2
+        if var > best_var:
+            best_var, thresh = var, i
+    crop = crop.point(lambda p, t=thresh: 255 if p > t else 0)
+    # Polarity: text is the minority class. If dark pixels are the
+    # majority the background is dark (dark UI panel, light text) —
+    # invert so OCR always sees dark text on light background. The
+    # parchment crop is ~1/3 dark (game around the panel): no invert.
+    dark_fraction = sum(hist[:thresh + 1]) / total
+    if dark_fraction > 0.55:
+        crop = ImageOps.invert(crop)
+    return crop, 0, y0, scale
+
+
+def ocr_left_panel_retry_lines(img, ocr_fn=None) -> list[tuple]:
+    """Retry OCR on the enhanced left-panel crop -> grouped lines
+    [(text,x,y,w,h)] in ORIGINAL screenshot coordinates, so pills
+    land on the panel rows exactly like first-pass hits.
+    ocr_fn(crop_img) -> word boxes in crop coords (injectable for
+    tests; default is the real OCR with a hard short timeout)."""
+    crop, ox, oy, scale = left_panel_retry_image(img)
+    if ocr_fn is None:
+        boxes = ocr_image_boxes(crop, timeout=RETRY_TIMEOUT_SECONDS)
+    else:
+        boxes = ocr_fn(crop)
+    mapped = [(text, ox + x / scale, oy + y / scale,
+               bw / scale, bh / scale)
+              for text, x, y, bw, bh in boxes or []]
+    return group_ocr_boxes(mapped)
+
+
 def ocr_image(img, lossless: bool = False) -> list[str]:
     """OCR an already-captured image. Returns grouped text lines."""
     return [text for text, *_ in ocr_image_line_boxes(img, lossless=lossless)]
