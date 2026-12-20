@@ -475,6 +475,18 @@ class GlobalClickWatcher:
 # Stash price labels (drawn on the slots themselves)
 # --------------------------------------------------------------------------
 
+def label_pill_rect(bbox, spec_x):
+    """Pill rect for a label spec: RIGHT edge pinned to spec_x + 4.
+
+    Specs in a printed list share one spec_x (ctrlf_label_slots),
+    and text is drawn anchor="se" (grows right-to-left), so pill
+    right sides share one pixel column regardless of text width
+    or the ★ prefix (Pierre 2026-12-20, video c012). Pinning to
+    spec_x instead of bbox x1 removes glyph-bearing wobble."""
+    x0, y0, _x1, y1 = bbox
+    return (x0 - 4, y0 - 1, spec_x + 4, y1 + 1)
+
+
 def label_specs(slot_results, rates, highlight_best=False):
     """Pure layout: [(x, y, text, color)] anchored bottom-right of slot.
 
@@ -660,12 +672,16 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
     for m in printed:
         x, y, w, h = m["rect"]
         ocr_names.add(m["name"])
-        # Vertically centred on the text row: fixed 22px pill rect
-        # around the line centre (label_specs anchors bottom-right,
-        # so spec y = centre + 9, pill spans centre-10..centre+10).
-        # image-0991582a Divine pill sat above the row.
+        # Vertically centred on the text row. Measured on video
+        # c012 (1716x720 = half of 3440x1440): pill centres sat
+        # ~6.5 video px = 13 real px ABOVE the glyph centres
+        # (Chaos/Exalted/Divine rows alike) with spec y =
+        # centre + 9 — the drawn pill is ~28px tall (11pt bold
+        # bbox + padding), so its centre lands above the anchor,
+        # and the OCR word box centre sits above the glyphs.
+        # Shift down 13: spec y = centre + 22.
         slots.append({**m, "rect": (anchors[id(m)],
-                                    y + h / 2 - 11, 0, 22)})
+                                    y + h / 2 + 2, 0, 22)})
     for s in icon_slots or []:
         if s.get("name") in ocr_names:
             continue
@@ -801,9 +817,8 @@ class LabelOverlay:
                                     anchor="se", fill=color)
                 bbox = c.bbox(tid)
                 if bbox:
-                    x0, y0, x1, y1 = bbox
                     pill = c.create_rectangle(
-                        x0 - 4, y0 - 1, x1 + 4, y1 + 1,
+                        *label_pill_rect(bbox, x),
                         fill="#14100c", outline="#c8a24a", width=1)
                     c.tag_lower(pill, tid)
             for x, y, w, h in unrecognized_rects:
