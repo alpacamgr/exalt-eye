@@ -1315,7 +1315,12 @@ class Overlay:
                                  "refreshed weekly)")
             else:
                 self.show(title, "Fetching icon list from poe.ninja…")
+        if (self._templates is not None
+                and time.monotonic()
+                - getattr(self, "_templates_checked_at", 0) < 60):
+            return self._templates
         manifest = ensure_icons(self.cfg["league"], progress)
+        self._templates_checked_at = time.monotonic()
         if self._templates is None or \
                 len(self._templates[0]) != len(manifest["items"]) or \
                 getattr(self, "_templates_version", None) != manifest.get("version"):
@@ -1626,7 +1631,7 @@ class Overlay:
                       "(old labels cleared)")
                 return
             print("[smart] press, old labels cleared")
-            self.root.after(150, lambda: threading.Thread(
+            self.root.after(60, lambda: threading.Thread(
                 target=self._smart_worker, daemon=True).start())
         try:
             self.root.after(0, _clear_then_start)
@@ -1635,7 +1640,7 @@ class Overlay:
                 return
             self.hide()
             self.labels.hide()
-            threading.Timer(0.15, lambda: threading.Thread(
+            threading.Timer(0.06, lambda: threading.Thread(
                 target=self._smart_worker, daemon=True).start()).start()
         return
 
@@ -1647,6 +1652,7 @@ class Overlay:
         return self.smart_scan()
 
     def _smart_worker(self):
+        _t0 = time.monotonic()
         try:
             try:
                 img = capture_screen()
@@ -1654,27 +1660,40 @@ class Overlay:
                 self.show("Smart scan unavailable", str(e),
                           auto_hide=True)
                 return
-            try:
-                stash_slots = detect_slots(img)
-            except Exception as e:  # noqa: BLE001 - probe is best-effort
-                print(f"[smart] stash probe failed: {e!r}")
-                stash_slots = []
-            try:
-                inventory = bool(detect_inventory_slots(img))
-            except Exception as e:  # noqa: BLE001
-                print(f"[smart] inventory probe failed: {e!r}")
-                inventory = False
-            try:
-                # Generic inventory-region probe: the fixed-anchor
-                # probe misses when the grid holds few navy cells
-                # (inventory=False in Pierre's inventory-only log),
-                # while generic detection found his slots and 0 on
-                # inventory-closed screenshots.
-                inv_slots = detect_slots(img, INVENTORY_REGION,
-                                         INVENTORY_GEOMETRY)
-            except Exception as e:  # noqa: BLE001
-                print(f"[smart] inventory slots probe failed: {e!r}")
-                inv_slots = []
+            _t_capture = time.monotonic() - _t0
+            # Probes + speculative printed-panel OCR in PARALLEL
+            # (2026-12-20 speed): sequential detect_slots x3 +
+            # OCR variants cost ~1-2s at 3440x1440 before any
+            # pricing. Printed OCR is speculative (discarded if
+            # inventory open / normal stash) but lets Runeshape
+            # skip full-screen OCR + reward geometry entirely.
+            def _probe(fn, fallback, label):
+                try:
+                    return fn()
+                except Exception as e:  # noqa: BLE001
+                    print(f"[smart] {label} probe failed: {e!r}")
+                    return fallback
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                f_stash = pool.submit(_probe, lambda: detect_slots(img),
+                                      [], "stash")
+                f_inv = pool.submit(
+                    _probe, lambda: bool(detect_inventory_slots(img)),
+                    False, "inventory")
+                f_invslots = pool.submit(
+                    _probe,
+                    lambda: detect_slots(img, INVENTORY_REGION,
+                                         INVENTORY_GEOMETRY),
+                    [], "inventory slots")
+                f_printed = pool.submit(
+                    _probe,
+                    lambda: self._left_panel_printed_matches(
+                        img, self.ninja.prices()),
+                    None, "printed")
+                stash_slots = f_stash.result()
+                inventory = f_inv.result()
+                inv_slots = f_invslots.result()
+                _printed_spec = f_printed.result()
+            _t_probe = time.monotonic() - _t0 - _t_capture
             mode = classify_smart_scan(stash_slots, inventory,
                                        img.width,
                                        inventory_slots=len(inv_slots))
@@ -1688,13 +1707,8 @@ class Overlay:
             # stash signature is suspicious: OCR the left panel
             # first; >=3 printed rows = reward, stash never runs.
             printed_matches = None
-            if mode == "stash" and not inventory:
-                try:
-                    printed_matches = self._left_panel_printed_matches(
-                        img, self.ninja.prices())
-                except Exception as e:  # noqa: BLE001 - probe only
-                    print(f"[smart] printed probe failed: {e!r}")
-                    printed_matches = None
+            if not inventory and _printed_spec:
+                printed_matches = _printed_spec
                 if should_skip_reward_icon(printed_matches, img.width):
                     print(f"[smart] printed panel detected before "
                           f"stash ({len(printed_matches)} rows), "
@@ -1770,6 +1784,10 @@ class Overlay:
                     print(f"[smart] stash retry priced={retry} "
                           f"({'kept' if retry >= 3 else 'discarded, reward kept'})")
             _flush_final()
+            print(f"[timing] smart capture={_t_capture:.2f}s "
+                  f"probe+printed={_t_probe:.2f}s "
+                  f"worker={time.monotonic() - _t0 - _t_capture - _t_probe:.2f}s "
+                  f"total={time.monotonic() - _t0:.2f}s mode={mode}")
         except Exception as e:  # noqa: BLE001 - panel must never hang
             self.show("Smart scan error",
                       f"Something went wrong: {e}\n"
@@ -1790,17 +1808,21 @@ class Overlay:
                                 build_name_index(ninja.categories))
         matches = []
         _t0 = time.monotonic()
-        for variant in ("threshold", "gray"):
-            try:
-                lines = ocr_left_panel_retry_lines(img, variant=variant)
-                matches = merge_ocr_matches(
-                    matches, match_lines(lines, self._name_index[1]))
-                print(f"[ocr] left-panel retry ({variant}): "
-                      f"{len(matches)} printed hits in "
-                      f"{time.monotonic() - _t0:.2f}s")
-            except Exception as e:  # noqa: BLE001
-                print(f"[ocr] left-panel retry ({variant}) "
-                      f"failed: {e!r}")
+        def _variant(variant):
+            lines = ocr_left_panel_retry_lines(img, variant=variant)
+            return match_lines(lines, self._name_index[1])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = {pool.submit(_variant, v): v
+                    for v in ("threshold", "gray")}
+            for fut, variant in futs.items():
+                try:
+                    matches = merge_ocr_matches(matches, fut.result())
+                except Exception as e:  # noqa: BLE001
+                    print(f"[ocr] left-panel retry ({variant}) "
+                          f"failed: {e!r}")
+        print(f"[ocr] left-panel variants parallel: "
+              f"{len(matches)} printed hits in "
+              f"{time.monotonic() - _t0:.2f}s")
         return matches
 
     def _scan_worker(self, img=None, report_empty=True,
@@ -1875,23 +1897,26 @@ class Overlay:
                         # 81a4f854); the gray crop is an
                         # independent look. Either variant failing
                         # (timeout) must not lose the other.
-                        for _variant in ("threshold", "gray"):
-                            try:
-                                retry_lines = \
-                                    ocr_left_panel_retry_lines(
-                                        img, variant=_variant)
-                                ocr_state["matches"] = merge_ocr_matches(
-                                    ocr_state["matches"],
-                                    match_lines(retry_lines,
-                                                self._name_index[1]))
-                                print(f"[ocr] left-panel retry "
-                                      f"({_variant}): "
-                                      f"{len(ocr_state['matches'])} "
-                                      f"printed hits in "
-                                      f"{time.monotonic() - _rt0:.2f}s")
-                            except Exception as e:  # noqa: BLE001
-                                print(f"[ocr] left-panel retry "
-                                      f"({_variant}) failed: {e!r}")
+                        def _rv(variant):
+                            return match_lines(
+                                ocr_left_panel_retry_lines(
+                                    img, variant=variant),
+                                self._name_index[1])
+                        with ThreadPoolExecutor(max_workers=2) as _p:
+                            _futs = {_p.submit(_rv, v): v for v in
+                                     ("threshold", "gray")}
+                            for _fut, _variant in _futs.items():
+                                try:
+                                    ocr_state["matches"] = \
+                                        merge_ocr_matches(
+                                            ocr_state["matches"],
+                                            _fut.result())
+                                except Exception as e:  # noqa: BLE001
+                                    print(f"[ocr] left-panel retry "
+                                          f"({_variant}) failed: {e!r}")
+                        print(f"[ocr] left-panel variants parallel: "
+                              f"{len(ocr_state['matches'])} printed "
+                              f"hits in {time.monotonic() - _rt0:.2f}s")
                     ocr_state["seconds"] = time.monotonic() - _ot0
                     if should_skip_reward_icon(
                             ocr_state["matches"], img.width):
@@ -1906,7 +1931,7 @@ class Overlay:
             # Printed-panel gate: give OCR a bounded head start so
             # >=3 printed rows skip reward icon geometry entirely
             # (video82 first geometry burned 2-3s, matched=1 false).
-            ocr_thread.join(timeout=1.5)
+            ocr_thread.join(timeout=0.9)
             icon_result, icon_error = None, None
             if should_skip_reward_icon(ocr_state["matches"],
                                        img.width):
