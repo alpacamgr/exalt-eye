@@ -646,7 +646,7 @@ def _cell_occupied(cell_rgb) -> bool:
     return std > 8.0 or bright > 0.04
 
 
-def _ghost_dim(cell_rgb) -> bool:
+def _ghost_dim(cell_rgb, name: str | None = None) -> bool:
     """True for ghost placeholder art / empty special-tab slots.
 
     See _cell_occupied notes for measured separation. Applied at
@@ -668,6 +668,14 @@ def _ghost_dim(cell_rgb) -> bool:
     # worth 0.14 div, the real best pick. Ghost placeholders have
     # essentially NO bright pixels, so require near-zero bright
     # AND ghost-range p95; sparse real icons clear at least one.
+    if name and name.startswith("Omen of "):
+        # Expedition ghost 2026-12-20: placeholder arc measured
+        # bright 0.000 / p95 53 in the screenshot, but an offset
+        # crop can pull p95 past 60 (slot border/neighbour art).
+        # Real sparse omens still have SOME bright pixels
+        # (Amelioration bright 0.009), so for omens near-zero
+        # bright alone is the ghost tell.
+        return bright < 0.005 and p95 < 90
     return bright < 0.005 and p95 < 60
 
 
@@ -3916,8 +3924,18 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
         # Multi-cell uniques exempt: placeholder art is 1x1, and a
         # genuinely dark unique union (Grip of Winter darkened in
         # game) can measure ghost-dim; score+margin already guard it.
-        if hit is not None and i not in unique_hit_idx \
-                and _ghost_dim(occupied[i][0]):
+        # 1x1 unique-pass hits are NOT exempt (Pierre 2026-12-20,
+        # Expedition tab): a ghost placeholder matched an Omen via
+        # the 1x1 pass (stash sweeps let ghost cells in as
+        # candidates), unique_hit_idx then exempted it here, and a
+        # false 7.8 chaos pill labelled an empty slot. Exemption
+        # requires a rect bigger than one cell.
+        _rect = occupied[i][1]
+        _cell = 72 * (img.size[1] / _REF_H) if img is not None else 72
+        _multi = (i in unique_hit_idx and _rect is not None
+                  and (_rect[2] > 1.3 * _cell or _rect[3] > 1.3 * _cell))
+        if hit is not None and not _multi \
+                and _ghost_dim(occupied[i][0], hit[0]):
             print(f"[stash] ghost slot rejected: {hit[0]} "
                   f"at {occupied[i][1]}")
             hits[i] = None

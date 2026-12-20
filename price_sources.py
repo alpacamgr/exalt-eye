@@ -274,7 +274,8 @@ class NinjaClient:
                 # Possessives lose their apostrophe in slugs
                 # ("medveds-crest..." -> "Medved's Crest...", matching
                 # the icon/display name or price lookup misses).
-                possessive = {"medveds": "Medved's", "olroths": "Olroth's",
+                possessive = {"jewellers": "Jeweller's",
+                              "medveds": "Medved's", "olroths": "Olroth's",
                               "uhtreds": "Uhtred's", "voranas": "Vorana's",
                               "runefathers": "Runefather's",
                               "runebinders": "Runebinder's"}
@@ -498,3 +499,24 @@ def format_price(divine: float | None, rates: dict) -> str:
     if ex >= 0.01:
         return f"{ex:.2f} ex"
     return "<0.01 ex"
+
+
+def format_total_price(divine: float | None, rates: dict) -> str:
+    """Total-worth format: like format_price, but sub-divine totals
+    also show the exalted equivalent.
+
+    Screenshot 2026-12-20 (Expedition tab): pills 6.1+7.6+9.7+3.0 ex
+    and 1.9+7.8 chaos summed to "Stash: 12 chaos" — arithmetically
+    right (1 chaos ~= 13 ex at ~334 ex / 25.3 chaos per div, so the
+    26.4 ex of pills is only ~2 chaos), but it read as wrong next to
+    ex-denominated pills bigger than the total. Showing both
+    ("12 chaos \u00b7 154 ex") makes the conversion checkable at a
+    glance. >= 1 div stays div-only; < 1 chaos stays ex-only."""
+    text = format_price(divine, rates)
+    if divine is None or divine >= 1:
+        return text
+    chaos = divine * rates.get("chaos", 0)
+    ex = divine * rates.get("exalted", 0)
+    if chaos >= 1 and ex >= 10:
+        return f"{text} \u00b7 {ex:.0f} ex"
+    return text
