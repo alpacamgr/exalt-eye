@@ -85,6 +85,12 @@ EXCHANGE_CATEGORIES = [
     # verified live 2026-12-19: 24 priced items with icons). The
     # Expedition category itself only prices flux + logbooks.
     "Verisium",
+    # Conquerors of Wraeclast league resources (verified live
+    # 2026-12-20: 17 priced items with icons — Sanguar
+    # Resin/Thread/Oil, Crimson/Scarlet/Vermilion tiers,
+    # Bloodvials, Raw Bloodstone). Pierre's inventory stacks
+    # were unlabeled and Ctrl+E showed no price without it.
+    "Forgemarks",
 ]
 UNIQUE_CATEGORIES = [
     "UniqueWeapons", "UniqueArmours", "UniqueAccessories",
