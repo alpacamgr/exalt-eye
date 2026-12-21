@@ -126,7 +126,15 @@ class NinjaPrices:
 # TTL is therefore capped at 300s; ETag revalidation makes a
 # refresh that finds no change nearly free (304, no body).
 MAX_TTL_SECONDS = 300
-MIN_MANUAL_REFRESH_SECONDS = 60
+MIN_MANUAL_REFRESH_SECONDS = 30
+# Background ETag revalidation cadence. poe.ninja responses are
+# CDN-cached (observed Cache-Control max-age=600, Age header,
+# ETag; docs: ~5 min HTTP cache, PoE2 data ~hourly upstream),
+# so conditional requests are cheap 304s until the cache rolls
+# — revalidating every 2 min catches the hourly update within
+# ~2 min without hammering origin. A 429 sets a backoff from
+# Retry-After and pauses all refresh until it expires.
+BACKGROUND_REVALIDATE_SECONDS = 120
 
 
 def price_age_text(fetched_at: float, now: float | None = None) -> str:
@@ -136,6 +144,8 @@ def price_age_text(fetched_at: float, now: float | None = None) -> str:
     age = max(0.0, (now or time.time()) - fetched_at)
     if age < 45:
         return "just now"
+    if age < 120:
+        return f"{age:.0f}s old"
     if age < 3600:
         return f"{age / 60:.0f} min old"
     return f"{age / 3600:.1f} h old"
@@ -153,10 +163,45 @@ class NinjaClient:
         self._etags: dict = {}       # (kind, cat) -> ETag
         self._raw: dict = {}         # (kind, cat) -> last JSON body
         self._last_manual_refresh = 0.0
+        self._last_checked_at = 0.0  # last ETag revalidation
+        self._backoff_until = 0.0    # 429 Retry-After horizon
+        self._bg_started = False
 
     @property
     def fetched_at(self) -> float:
         return self._cache.fetched_at if self._cache else 0.0
+
+    @property
+    def last_checked_at(self) -> float:
+        return self._last_checked_at
+
+    def start_background_refresh(self) -> None:
+        """Daemon thread: ETag-revalidate every
+        BACKGROUND_REVALIDATE_SECONDS once prices exist, so the
+        hourly poe.ninja update lands within ~2 min even if
+        Pierre doesn't scan/press Ctrl+Shift+R. Scans still
+        serve stale-while-revalidate; 429 backoff pauses it."""
+        with self._lock:
+            if self._bg_started:
+                return
+            self._bg_started = True
+        def run():
+            while True:
+                time.sleep(15)
+                try:
+                    if not self._cache:
+                        continue
+                    now = time.time()
+                    if now < self._backoff_until:
+                        continue
+                    due = max(self._last_checked_at,
+                              self._cache.fetched_at) + \
+                        BACKGROUND_REVALIDATE_SECONDS
+                    if now >= due:
+                        self._refresh_in_background()
+                except Exception:  # noqa: BLE001 - keep thread alive
+                    pass
+        threading.Thread(target=run, daemon=True).start()
 
     def age_text(self) -> str:
         return price_age_text(self.fetched_at)
@@ -211,12 +256,24 @@ class NinjaClient:
             for fut, key in futures.items():
                 try:
                     out[key] = fut.result(timeout=20)
+                except RateLimited as e:
+                    # Respect Retry-After: pause every refresh
+                    # (background, TTL, manual) until it expires;
+                    # stale cache keeps serving meanwhile.
+                    self._backoff_until = max(
+                        self._backoff_until,
+                        time.time() + max(60.0, e.retry_after))
+                    print(f"[prices] poe.ninja 429, backing off "
+                          f"{e.retry_after:.0f}s")
+                    continue
                 except Exception:  # noqa: BLE001 - skip failed category
                     continue
         return out
 
     def prices(self, force: bool = False) -> NinjaPrices:
         if not force and self._cache:
+            if time.time() < self._backoff_until:
+                return self._cache
             if time.time() - self._cache.fetched_at < self.ttl:
                 return self._cache
             # Stale-while-revalidate: once prices exist, a scan never
@@ -229,6 +286,8 @@ class NinjaClient:
             # Another thread may have refreshed while we waited.
             if (not force and self._cache
                     and time.time() - self._cache.fetched_at < self.ttl):
+                return self._cache
+            if self._cache and time.time() < self._backoff_until:
                 return self._cache
             return self._prices_locked()
 
@@ -249,8 +308,19 @@ class NinjaClient:
         threading.Thread(target=run, daemon=True).start()
 
     def _prices_locked(self) -> NinjaPrices:
+        before = {k: id(v) for k, v in self._raw.items()}
         fetched = self._fetch_all()
-        out = NinjaPrices(league=self.league, fetched_at=time.time())
+        self._last_checked_at = time.time()
+        # All-304 revalidation: data didn't change, keep the
+        # original fetched_at so price age stays honest (the
+        # hourly upstream age, not "just now" every 2 min).
+        unchanged = bool(before) and all(
+            id(self._raw.get(k)) == v for k, v in before.items())
+        if unchanged and self._cache and len(fetched) >= len(before):
+            return self._cache
+        fetched_at = (self._cache.fetched_at
+                      if unchanged and self._cache else time.time())
+        out = NinjaPrices(league=self.league, fetched_at=fetched_at)
         for cat in EXCHANGE_CATEGORIES:
             data = fetched.get(("exchange", cat))
             if data is None:
