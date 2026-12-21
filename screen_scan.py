@@ -384,7 +384,7 @@ def printed_row_geometry(matches):
     return pitch, rights[len(rights) // 2]
 
 
-def consensus_printed_matches(variant_matches):
+def consensus_printed_matches(variant_matches, img_width=None):
     """OCR consensus across crop variants, clustered by row geometry.
 
     Each variant (threshold/gray/raw/text/full) votes per row
@@ -397,6 +397,13 @@ def consensus_printed_matches(variant_matches):
     for vi, matches in enumerate(variant_matches or []):
         for m in matches or []:
             if m.get("rect"):
+                # Printed panel is LEFT only (x<0.25w): full-screen
+                # merge brought quest text "Strange Reflection"
+                # in as Raven's Reflection, clustering with and
+                # outvoting the Greater/Lesser Jeweller row at
+                # the same y (2026-12-20). Outside rows never vote.
+                if img_width and m["rect"][0] >= img_width * 0.25:
+                    continue
                 flat.append((vi, m))
     if not flat:
         return []
@@ -453,6 +460,38 @@ def consensus_printed_matches(variant_matches):
             kept.append(m)
         winners = kept
     return sorted(winners, key=lambda r: -r["total"])
+
+
+def left_panel_matches(matches, img_width):
+    """Printed matches starting in the left panel (x<0.25w) only."""
+    if not img_width:
+        return list(matches or [])
+    return [m for m in matches or []
+            if m.get("rect") and m["rect"][0] < img_width * 0.25]
+
+
+def missing_printed_row_centers(matches):
+    """Row centres where a printed list has a pitch gap (a row
+    every OCR variant dropped: Lesser Jeweller, image-8eee1833,
+    consensus 4 hits for 6 rows). Pitch = smallest row gap
+    (median breaks when half the rows are missing). Cap 4."""
+    rows = sorted(m["rect"][1] + m["rect"][3] / 2
+                  for m in matches or [] if m.get("rect"))
+    if len(rows) < 3:
+        return []
+    gaps = [b - a for a, b in zip(rows, rows[1:]) if b - a > 12]
+    if not gaps:
+        return []
+    pitch = min(gaps)
+    if pitch < 24:
+        return []
+    out = []
+    for a, b in zip(rows, rows[1:]):
+        k = 1
+        while a + k * pitch < b - 0.4 * pitch and len(out) < 4:
+            out.append(a + k * pitch)
+            k += 1
+    return out
 
 
 def match_lines(lines: list, name_index: dict,
@@ -1046,6 +1085,65 @@ def ocr_left_panel_retry_lines(img, ocr_fn=None,
                bw / scale, bh / scale)
               for text, x, y, bw, bh in boxes or []]
     return group_ocr_boxes(mapped)
+
+
+def ocr_missing_printed_rows(img, matches, name_index, ocr_fn=None):
+    """Re-OCR pitch-gap row bands of a printed panel and return
+    recovered matches. Windows OCR intermittently returns NO
+    words for one row in every crop variant (Lesser/Greater
+    Jeweller, images 8eee1833/99c1) while neighbours read clean;
+    a tight band crop at 3x is a different OCR problem and
+    reads it. Bounded: <=4 bands, left panel x<0.25w only."""
+    centers = missing_printed_row_centers(matches)
+    if not centers:
+        return []
+    pitch, _right = printed_row_geometry(matches)
+    gaps = []
+    rows = sorted(m["rect"][1] + m["rect"][3] / 2
+                  for m in matches if m.get("rect"))
+    gaps = [b - a for a, b in zip(rows, rows[1:]) if b - a > 12]
+    pitch = min(gaps) if gaps else (pitch or 54)
+    w, h = img.size
+    x0, x1 = int(w * 0.05), int(w * 0.25)
+    found = []
+    for cy in centers:
+        y0 = max(0, int(cy - pitch * 0.55))
+        y1 = min(h, int(cy + pitch * 0.55))
+        band = img.crop((x0, y0, x1, y1))
+        variants = []
+        crop, scale = _enhance_ocr_crop(band)
+        variants.append((crop, scale))
+        from PIL import ImageOps
+        gray = ImageOps.autocontrast(band.convert("L"))
+        gs = min(3.0, OCR_MAX_SIDE / max(gray.width, gray.height))
+        variants.append((gray.resize((round(gray.width * gs),
+                                      round(gray.height * gs))), gs))
+        for crop, scale in variants:
+            try:
+                boxes = (ocr_fn(crop) if ocr_fn is not None
+                         else ocr_image_boxes(
+                             crop, timeout=RETRY_TIMEOUT_SECONDS))
+            except Exception:  # noqa: BLE001 - recovery is bonus
+                continue
+            mapped = [(t, x0 + bx / scale, y0 + by / scale,
+                       bw / scale, bh / scale)
+                      for t, bx, by, bw, bh in boxes or []]
+            for m in match_lines(group_ocr_boxes(mapped), name_index):
+                if m.get("rect") and abs(
+                        m["rect"][1] + m["rect"][3] / 2 - cy) \
+                        <= 0.35 * pitch:
+                    if all(m["name"] != f["name"] or abs(
+                            m["rect"][1] - f["rect"][1]) > 12
+                           for f in found):
+                        found.append(m)
+            if found and abs(found[-1]["rect"][1]
+                             + found[-1]["rect"][3] / 2 - cy) \
+                    <= 0.35 * pitch:
+                break
+    if found:
+        print(f"[ocr] missing-row recovery: "
+              f"{[m['name'] for m in found]}")
+    return found
 
 
 

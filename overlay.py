@@ -39,7 +39,8 @@ from price_sources import (NinjaClient, RateLimited, TradeClient,
 from screen_scan import ScanUnavailable, build_name_index, capture_screen, \
     consensus_printed_matches, match_lines, merge_ocr_matches, \
     merge_printed_unique_matches, \
-    ocr_image_line_boxes, ocr_left_panel_retry_lines, \
+    left_panel_matches, ocr_image_line_boxes, \
+    ocr_left_panel_retry_lines, ocr_missing_printed_rows, \
     unique_collection_matches
 from stash_scan import (DEBUG_PATH, INVENTORY_GEOMETRY, INVENTORY_REGION,
                         StashScanUnavailable,
@@ -1870,7 +1871,11 @@ class Overlay:
                 except Exception as e:  # noqa: BLE001
                     print(f"[ocr] left-panel retry ({variant}) "
                           f"failed: {e!r}")
-        matches = consensus_printed_matches(variant_lists)
+        matches = consensus_printed_matches(variant_lists,
+                                            img.width)
+        matches = merge_ocr_matches(
+            matches, ocr_missing_printed_rows(
+                img, matches, self._name_index[1]))
         print(f"[ocr] left-panel consensus: "
               f"{len(matches)} printed hits in "
               f"{time.monotonic() - _t0:.2f}s")
@@ -1925,7 +1930,9 @@ class Overlay:
                             build_name_index(ninja.categories))
                         ocr_state["matches"] = \
                             consensus_printed_matches(
-                                [ocr_state["matches"], full])
+                                [ocr_state["matches"],
+                                 left_panel_matches(full, img.width)],
+                                img.width)
                     except Exception as e:  # noqa: BLE001
                         print(f"[ocr] full-screen merge failed: {e!r}")
                     ocr_state["seconds"] = time.monotonic() - _ot0
@@ -1983,7 +1990,13 @@ class Overlay:
                                     print(f"[ocr] left-panel retry "
                                           f"({_variant}) failed: {e!r}")
                         ocr_state["matches"] = \
-                            consensus_printed_matches(_variant_lists)
+                            consensus_printed_matches(
+                                _variant_lists, img.width)
+                        ocr_state["matches"] = merge_ocr_matches(
+                            ocr_state["matches"],
+                            ocr_missing_printed_rows(
+                                img, ocr_state["matches"],
+                                self._name_index[1]))
                         print(f"[ocr] left-panel consensus: "
                               f"{len(ocr_state['matches'])} printed "
                               f"hits in {time.monotonic() - _rt0:.2f}s")
