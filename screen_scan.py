@@ -270,6 +270,11 @@ def match_lines(lines: list, name_index: dict,
             entry,(tuple,list)) else (entry,None)
         if not raw or len(raw.strip()) < 4:
             continue
+        # OCR can glue a trailing possessive to the next word
+        # ("Fenumus'Rune of Agony", video c7b7 rows): split
+        # s'<Capital> before normalizing joins them into
+        # "fenumusrune", which matches nothing.
+        raw = re.sub(r"([a-z])['’‘`´ʼʹ′]([A-Z])", r"\1' \2", raw)
         cleaned, count = _extract_count(raw.strip())
         norm_line = _normalize(cleaned)
         if len(norm_line) < 4:
@@ -764,6 +769,18 @@ def left_panel_retry_image(img, variant="threshold"):
     y0 = int(h * RETRY_TOP_FRACTION)
     y1 = max(y0 + 1, int(h * RETRY_BOTTOM_FRACTION))
     raw = img.crop((0, y0, x1, y1))
+    if variant == "raw":
+        # Third independent look: plain upscale, no contrast or
+        # threshold processing (Jeweller rows dropped by both
+        # processed variants, images 94050/07f12).
+        crop = raw
+        scale = min(2.0, OCR_MAX_SIDE / max(crop.width, crop.height))
+        if scale > 1.01:
+            crop = crop.resize((round(crop.width * scale),
+                                round(crop.height * scale)))
+        else:
+            scale = 1.0
+        return crop, 0, y0, scale
     if variant == "gray":
         from PIL import ImageOps
         crop = ImageOps.autocontrast(raw.convert("L"))
