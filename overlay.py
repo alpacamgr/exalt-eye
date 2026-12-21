@@ -75,11 +75,14 @@ DEFAULT_CONFIG = {
     "hotkey_settings": "f3",
     "poesessid": "",
     "roll_fraction": 0.85,
-    # poe.ninja PoE2 data refreshes ~hourly upstream, HTTP cache
-    # ~5 min (ETag) — TTL capped at 300 in NinjaClient, an old
-    # config's 900 is treated as 300. Ctrl+Shift+R forces a
-    # revalidation (max once/min; 304s make it near-instant).
-    "ninja_ttl_seconds": 300,
+    # poe.ninja PoE2 data refreshes ~hourly upstream, CDN cache
+    # ~5-10 min (ETag) — background revalidation every 2 min +
+    # stale-while-revalidate on scan catch the hourly update
+    # within ~2 min; TTL capped at 300 in NinjaClient (an old
+    # config's 900 is treated as 300, 300 still revalidates in
+    # background). Ctrl+Shift+R forces a revalidation now
+    # (max once/30s; 304s make it near-instant, 429 backs off).
+    "ninja_ttl_seconds": 120,
     "opacity": 0.92,
     "stash_labels": True,       # price labels drawn on stash slots
     "stash_labels_unrecognized": False,  # "?" on unrecognized slots
@@ -1240,6 +1243,7 @@ class Overlay:
         self._settings_buttons = {}
         self._settings_status = None
         self.ninja = NinjaClient(cfg["league"], cfg["ninja_ttl_seconds"])
+        self.ninja.start_background_refresh()
         self.trade = TradeClient(cfg["league"], cfg.get("poesessid", ""))
         self.loot = LootTracker()
         self.last_trade_url = ""
@@ -2364,7 +2368,7 @@ class Overlay:
 
     def refresh_prices(self):
         """Ctrl+Shift+R: force poe.ninja revalidation (ETag; max
-        once/min). Shows a small confirmation panel."""
+        once/30s). Shows a small confirmation panel."""
         def worker():
             try:
                 ninja, did = self.ninja.refresh()
@@ -2376,8 +2380,9 @@ class Overlay:
             self._name_index = (ninja.fetched_at,
                                 build_name_index(ninja.categories))
             note = ("Revalidated with poe.ninja." if did else
-                    "Already refreshed <1 min ago — poe.ninja data "
-                    "only changes ~hourly upstream.")
+                    "Already revalidated <30s ago — background "
+                    "checks run every 2 min; poe.ninja data only "
+                    "changes ~hourly upstream.")
             self.show("Prices refreshed",
                       f"{note}\nPrices {price_age_text(ninja.fetched_at)}"
                       f"  •  1 div = {ninja.rates.get('chaos', 0):.1f} "

@@ -2336,15 +2336,12 @@ def _ink_components(ink):
     return sorted(comps)
 
 
-def read_stack_count(cell_rgb) -> int | None:
-    """Stack count by digit-template matching, or None if unsure.
+def _digit_scores(cell_rgb):
+    """Per-component digit-template correlations, or None.
 
-    Segments denoised digit ink in the top-left corner and classifies
-    each component against the glyph templates. A read is accepted
-    only if every digit correlates >=0.75 with a >=0.12 margin over
-    the runner-up — misaligned cells (essence-tab ghosts) score far
-    below that and fall through to OCR / count 1 instead of
-    inventing a number.
+    One 10-score row per segmented digit component in the
+    top-left corner, left to right. Shared by the strict
+    template reader and the OCR cross-check below.
     """
     try:
         crop = _stack_crop(cell_rgb, "tl")
@@ -2359,26 +2356,78 @@ def read_stack_count(cell_rgb) -> int | None:
         if not comps or len(comps) > 4:
             return None
         templates = _digit_templates()
-        digits = []
+        t = templates - templates.mean(axis=1, keepdims=True)
+        t_norm = np.linalg.norm(t, axis=1)
+        rows = []
         for x0, y0, x1, y1 in comps:
             glyph = Image.fromarray(
                 (ink[y0:y1, x0:x1] * 255).astype(np.uint8)).resize(
                     (12, 16), Image.BILINEAR)
             vec = np.asarray(glyph, dtype=np.float32).ravel() / 255.0
-            # Correlation of vec against each template row.
             v = vec - vec.mean()
-            t = templates - templates.mean(axis=1, keepdims=True)
-            denom = np.linalg.norm(t, axis=1) * np.linalg.norm(v)
-            scores = (t @ v) / np.maximum(denom, 1e-9)
-            order = np.argsort(-scores)
-            best, second = float(scores[order[0]]), float(scores[order[1]])
-            if best < 0.75 or best - second < 0.12:
-                return None
-            digits.append(str(int(order[0])))
-        value = int("".join(digits))
-        return value if 1 <= value <= 5000 else None
+            denom = t_norm * np.linalg.norm(v)
+            rows.append((t @ v) / np.maximum(denom, 1e-9))
+        return rows
     except Exception:  # noqa: BLE001 - best effort, OCR fallback next
         return None
+
+
+def read_stack_count(cell_rgb) -> int | None:
+    """Stack count by digit-template matching, or None if unsure.
+
+    A read is accepted only if every digit correlates >=0.75
+    with a >=0.12 margin over the runner-up — misaligned cells
+    (essence-tab ghosts) score far below that and fall through
+    to OCR / count 1 instead of inventing a number.
+    """
+    rows = _digit_scores(cell_rgb)
+    if not rows:
+        return None
+    np = _require_numpy()
+    digits = []
+    for scores in rows:
+        order = np.argsort(-scores)
+        best, second = float(scores[order[0]]), float(scores[order[1]])
+        if best < 0.75 or best - second < 0.12:
+            return None
+        digits.append(str(int(order[0])))
+    value = int("".join(digits))
+    return value if 1 <= value <= 5000 else None
+
+
+def _ocr_count_plausible(cell_rgb, value: int) -> bool:
+    """Cross-check an OCR stack count against digit templates.
+
+    Pierre 2026-12-20: 38x Greater Essence of Abrasion pill read
+    1.36 div — the count OCR had inflated 38 to ~89
+    (0.01522 div x 89 = 1.36) and nothing validated it. OCR
+    counts were accepted blindly whenever the strict template
+    reader was unsure. Now: when the segmented digit components
+    line up 1:1 with the OCR digits, every OCR digit must score
+    within 0.05 of the template best for its component (a real
+    3 does not template-match 8). Length mismatch (noise digit,
+    Regal x110) or no components: accept — denoised pass /
+    majority vote still guard those, and blank synthetic cells
+    in tests must not reject OCR.
+    """
+    rows = _digit_scores(cell_rgb)
+    text = str(value)
+    if not rows or len(rows) != len(text):
+        return True
+    for scores, ch in zip(rows, text):
+        if float(scores[int(ch)]) < float(scores.max()) - 0.05:
+            return False
+    return True
+
+
+def _count_digit_score(cell_rgb, value: int) -> float:
+    """Summed template correlation of a count's digits (-inf if
+    the component layout doesn't line up with the digits)."""
+    rows = _digit_scores(cell_rgb)
+    text = str(value)
+    if not rows or len(rows) != len(text):
+        return float("-inf")
+    return sum(float(s[int(ch)]) for s, ch in zip(rows, text))
 
 
 def _build_count_sheet(prepped):
@@ -2596,11 +2645,32 @@ def ocr_stack_counts(cell_imgs, ocr_boxes_fn=None,
             print(f"[stash] count OCR failed: {result['error']!r}")
         found = _counts_from_boxes(result.get("boxes", []), prepped,
                                    tile_w, tile_h, cols, content_rows)
+        # Cross-check top-left OCR counts against digit templates
+        # (38 read as 89 inflated a pill to 1.36 div, 2026-12-20).
+        # Bottom-left reads have no template layout to check.
+        if corner == "tl":
+            rejected = {i: v for i, v in found.items()
+                        if not _ocr_count_plausible(cell_imgs[i], v)}
+            if rejected:
+                print(f"[stash] count OCR rejected implausible "
+                      f"{sorted(rejected.items())}")
+                found = {i: v for i, v in found.items()
+                         if i not in rejected}
         label = corner + ("-denoised" if denoise else "")
         print(f"[stash] count OCR ({label}): "
               f"{len(result.get('boxes', []))} words, "
               f"{len(found)} counts read {sorted(found.items())}")
         for i, value in found.items():
+            if denoise and corner == "tl" and i in ocr_read \
+                    and counts[i] != value \
+                    and len(str(counts[i])) == len(str(value)):
+                # Plain vs denoised disagree on the same digits:
+                # keep whichever the digit templates support
+                # (denoised used to win blindly). Length-changing
+                # corrections (Regal x110 -> x10) still win.
+                if _count_digit_score(cell_imgs[i], counts[i]) >= \
+                        _count_digit_score(cell_imgs[i], value):
+                    continue
             counts[i] = value
             if not denoise:
                 ocr_read.add(i)
@@ -2628,6 +2698,11 @@ def ocr_stack_counts(cell_imgs, ocr_boxes_fn=None,
             value = _ocr_stack_count(cell_imgs[i], denoise=True)
             if value == 1:
                 value = _ocr_stack_count(cell_imgs[i])
+            if value != 1 and not _ocr_count_plausible(
+                    cell_imgs[i], value):
+                print(f"[stash] per-slot count OCR rejected "
+                      f"implausible x{value} for cell {i}")
+                value = 1
             counts[i] = value
     return counts
 
