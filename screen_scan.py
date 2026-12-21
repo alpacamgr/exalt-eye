@@ -79,7 +79,11 @@ def _normalize(text: str) -> str:
     """
     text = _APOSTROPHE_RE.sub("", text.lower())
     text = _NON_WORD_RE.sub(" ", text)
-    return " ".join(text.split())
+    # OCR US-spelling misread of Jeweller's (99c1/3bf4 rows kept
+    # dropping): fold jeweler(s) -> jeweller(s) both sides.
+    return " ".join({"jeweler": "jeweller",
+                     "jewelers": "jewellers"}.get(w, w)
+                    for w in text.split())
 
 
 def _possessive_alias(name: str) -> str:
@@ -252,6 +256,205 @@ def merge_ocr_matches(first: list, second: list) -> list[dict]:
     return sorted(merged, key=lambda r: -r["total"])
 
 
+
+# --- Printed-reward dictionary matching (robust, 2026-12-20) ---
+# OCR of Runeshape rows kept dropping single rows (Greater/Lesser
+# Jeweller, Fenumus) while neighbours priced: exact-substring +
+# SequenceMatcher windows are brittle to 1-2 glyph errors spread
+# across tokens. This matcher scores EVERY dictionary name whose
+# token count / edge letters could fit the line by per-token
+# Levenshtein edit distance, with OCR-confusable canonicalisation,
+# and accepts only low-edit, high-similarity alignments.
+def _ocr_canonical(word: str) -> str:
+    w = word.replace("0", "o").replace("1", "l").replace("5", "s")
+    w = w.replace("rn", "m").replace("vv", "w").replace("cl", "d")
+    return w
+
+
+def _edit_distance(a: str, b: str, cap: int = 3) -> int:
+    """Levenshtein with early cap (returns >cap when exceeded)."""
+    if abs(len(a) - len(b)) > cap:
+        return cap + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        best = i
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[-1] + 1,
+                           prev[j - 1] + (ca != cb)))
+            best = min(best, cur[-1])
+        if best > cap:
+            return cap + 1
+        prev = cur
+    return prev[-1]
+
+
+_PRINTED_BUCKETS_CACHE: dict = {}
+
+
+def _printed_buckets(norm_names, name_index):
+    hit = _PRINTED_BUCKETS_CACHE.get(id(name_index))
+    if hit is not None and hit[0] is name_index:
+        return hit[1]
+    buckets = {}
+    for entry in norm_names:
+        toks = entry[0].split()
+        if not toks:
+            continue
+        for key in ((len(toks), toks[0][0]), (len(toks), toks[-1][0])):
+            buckets.setdefault(key, []).append(entry)
+    _PRINTED_BUCKETS_CACHE.clear()
+    _PRINTED_BUCKETS_CACHE[id(name_index)] = (name_index, buckets)
+    return buckets
+
+
+def _printed_dictionary_hit(line_variants, norm_names, name_index):
+    """Best (name, value, score) by token edit distance, or None.
+
+    Windows of the name's token count slide over each line variant
+    (count prefixes / panel text already stripped or extra). A hit
+    needs total char edits <=2 (<=3 for long names), no token off
+    by >2, similarity >=0.82, and either an exact token or <=1
+    total edit — unrelated lines cannot fuzzy in."""
+    buckets = _printed_buckets(norm_names, name_index)
+    best = None  # (edits, -len, name, value, score)
+    seen = set()
+    for variant in line_variants:
+        vtoks = [_ocr_canonical(t) for t in variant.split()]
+        if len(vtoks) < 2:
+            continue
+        cand = []
+        for ntok in range(max(2, len(vtoks) - 2), len(vtoks) + 1):
+            for edge in (vtoks[0][0], vtoks[-1][0]):
+                cand += buckets.get((ntok, edge), ())
+        for norm_name, name, value in cand:
+            if (norm_name, variant) in seen:
+                continue
+            seen.add((norm_name, variant))
+            ntoks = [_ocr_canonical(t) for t in norm_name.split()]
+            if len(ntoks) > len(vtoks) or len(vtoks) - len(ntoks) > 2:
+                continue
+            cap = 3 if len(norm_name) >= 19 else 2
+            for i in range(len(vtoks) - len(ntoks) + 1):
+                wtoks = vtoks[i:i + len(ntoks)]
+                edits = 0
+                exact = 0
+                ok = True
+                for wt, nt in zip(wtoks, ntoks):
+                    if wt == nt:
+                        exact += 1
+                        continue
+                    d = _edit_distance(wt, nt, cap=2)
+                    if d > 2:
+                        ok = False
+                        break
+                    edits += d
+                    if edits > cap:
+                        ok = False
+                        break
+                if not ok or (exact == 0 and edits > 1):
+                    continue
+                sim = 1.0 - edits / max(len(norm_name), 1)
+                if sim < 0.82:
+                    continue
+                # Coverage matters: mutated "Grater Exalted Orb"
+                # (1 edit, full line) must beat exact shorter
+                # "Exalted Orb" substring leaving a token over.
+                key = (edits + (len(vtoks) - len(ntoks)),
+                       -len(norm_name))
+                if best is None or key < best[0]:
+                    best = (key, name, value, sim)
+    if best is None:
+        return None
+    return best[1], best[2], best[3]
+
+
+def printed_row_geometry(matches):
+    """(pitch, right_median) of a printed list, or (None, None).
+
+    Row pitch = median gap between sorted row centres (compact
+    ~54px / normal ~108px at 1440p); rights are right-aligned."""
+    rows = [m for m in matches or [] if m.get("rect")]
+    if len(rows) < 2:
+        return None, None
+    cys = sorted(m["rect"][1] + m["rect"][3] / 2 for m in rows)
+    gaps = [b - a for a, b in zip(cys, cys[1:]) if b - a > 12]
+    pitch = sorted(gaps)[len(gaps) // 2] if gaps else None
+    rights = sorted(m["rect"][0] + m["rect"][2] for m in rows)
+    return pitch, rights[len(rights) // 2]
+
+
+def consensus_printed_matches(variant_matches):
+    """OCR consensus across crop variants, clustered by row geometry.
+
+    Each variant (threshold/gray/raw/text/full) votes per row
+    cluster (centres within 24px); the name with most variant
+    votes wins, ties by match score then name length. Rect is the
+    median of winning sightings, count the modal count. Single-
+    vote clusters far off the row pitch grid / right-alignment
+    are dropped as scenery when >=4 rows establish geometry."""
+    flat = []
+    for vi, matches in enumerate(variant_matches or []):
+        for m in matches or []:
+            if m.get("rect"):
+                flat.append((vi, m))
+    if not flat:
+        return []
+    flat.sort(key=lambda t: t[1]["rect"][1] + t[1]["rect"][3] / 2)
+    clusters = []
+    for vi, m in flat:
+        cy = m["rect"][1] + m["rect"][3] / 2
+        if clusters and abs(cy - clusters[-1][0]) <= 24:
+            clusters[-1][1].append((vi, m))
+            n = len(clusters[-1][1])
+            clusters[-1][0] += (cy - clusters[-1][0]) / n
+        else:
+            clusters.append([cy, [(vi, m)]])
+    winners = []
+    for _cy, sightings in clusters:
+        votes = {}
+        for vi, m in sightings:
+            v = votes.setdefault(m["name"], {"variants": set(),
+                                             "score": 0.0, "ms": []})
+            v["variants"].add(vi)
+            v["score"] += m.get("score", 1.0)
+            v["ms"].append(m)
+        name, v = max(votes.items(), key=lambda kv: (
+            len(kv[1]["variants"]), kv[1]["score"], len(kv[0])))
+        ms = v["ms"]
+        def med(vals):
+            vals = sorted(vals)
+            return vals[len(vals) // 2]
+        rect = tuple(med([m["rect"][i] for m in ms]) for i in range(4))
+        counts = [m["count"] for m in ms]
+        count = max(set(counts), key=lambda c: (counts.count(c), c))
+        unit = ms[0]["unit_value"]
+        winners.append({"name": name, "count": count,
+                        "unit_value": unit,
+                        "total": (unit or 0) * count, "rect": rect,
+                        "score": v["score"] / max(len(ms), 1),
+                        "votes": len(v["variants"])})
+    pitch, right_med = printed_row_geometry(winners)
+    if pitch and len(winners) >= 4:
+        kept = []
+        base = min(m["rect"][1] + m["rect"][3] / 2 for m in winners)
+        for m in winners:
+            cy = m["rect"][1] + m["rect"][3] / 2
+            off = abs((cy - base) % pitch)
+            off = min(off, pitch - off)
+            right = m["rect"][0] + m["rect"][2]
+            nearest = min((abs(cy - (o["rect"][1] + o["rect"][3] / 2))
+                           for o in winners if o is not m),
+                          default=0)
+            if m["votes"] == 1 and (off > 0.35 * pitch
+                                    or nearest > 2.5 * pitch
+                                    or abs(right - right_med) > 220):
+                continue  # scenery sighting, not a panel row
+            kept.append(m)
+        winners = kept
+    return sorted(winners, key=lambda r: -r["total"])
+
+
 def match_lines(lines: list, name_index: dict,
                 threshold: float = 0.82) -> list[dict]:
     """Match OCR lines against known item names.
@@ -281,6 +484,7 @@ def match_lines(lines: list, name_index: dict,
             continue
 
         hit = None  # (display_name, unit_value)
+        hit_score = 1.0
         # 1) Exact substring (word-boundary padded) — the common case for
         #    reward/trade windows where the name sits inside a longer line.
         #    Also try the line with a standalone possessive "s" token
@@ -303,7 +507,11 @@ def match_lines(lines: list, name_index: dict,
                     _seen.add(id(e))
                     candidates.append(e)
         candidates.sort(key=lambda t: -len(t[0]))
-        for variant in line_variants:
+        dh = _printed_dictionary_hit(line_variants, norm_names,
+                                     name_index)
+        if dh is not None:
+            hit, hit_score = (dh[0], dh[1]), dh[2]
+        for variant in (line_variants if hit is None else []):
             padded = f" {variant} "
             for norm_name, name, value in candidates:
                 if f" {norm_name} " in padded:
@@ -353,6 +561,13 @@ def match_lines(lines: list, name_index: dict,
                         if ratio >= best_ratio:
                             best_ratio, best = ratio, (name, value)
             hit = best
+        # 1c) Printed-reward dictionary: per-token edit distance
+        # over every name that could fit (Jeweller/Fenumus rows).
+        if hit is None:
+            dh = _printed_dictionary_hit(line_variants, norm_names,
+                                         name_index)
+            if dh is not None:
+                hit, hit_score = (dh[0], dh[1]), dh[2]
         # 2) Fuzzy whole-line match for OCR misreads ("Divine 0rb").
         #    Length prune first: ratio <= 2*min/(len sum), so names far
         #    from the line length can never reach the threshold.
@@ -384,7 +599,7 @@ def match_lines(lines: list, name_index: dict,
         name, value = hit
         entry = {"name": name, "count": count,
                  "unit_value": value, "total": value * count,
-                 "rect": rect}
+                 "rect": rect, "score": hit_score}
         for i, prev in enumerate(found):
             if prev["name"] == name and _same_printed_row(prev, entry):
                 if count > prev["count"]:
@@ -769,6 +984,26 @@ def left_panel_retry_image(img, variant="threshold"):
     y0 = int(h * RETRY_TOP_FRACTION)
     y1 = max(y0 + 1, int(h * RETRY_BOTTOM_FRACTION))
     raw = img.crop((0, y0, x1, y1))
+    if variant in ("text", "textthresh"):
+        # Text-only crop: skip the rune-icon column (~0.23h) whose
+        # glyphs merge into row lines and drop Jeweller rows
+        # (99c1 Greater / 3bf4 Lesser still missing after full +
+        # threshold/gray/raw). Names are right-aligned in
+        # ~0.23-0.50h; tighter crop upscales cleaner.
+        tx0 = int(h * 0.23)
+        traw = img.crop((tx0, y0, x1, y1))
+        if variant == "textthresh":
+            crop, scale = _enhance_ocr_crop(traw)
+            return crop, tx0, y0, scale
+        from PIL import ImageOps
+        crop = ImageOps.autocontrast(traw.convert("L"))
+        scale = min(2.0, OCR_MAX_SIDE / max(crop.width, crop.height))
+        if scale > 1.01:
+            crop = crop.resize((round(crop.width * scale),
+                                round(crop.height * scale)))
+        else:
+            scale = 1.0
+        return crop, tx0, y0, scale
     if variant == "raw":
         # Third independent look: plain upscale, no contrast or
         # threshold processing (Jeweller rows dropped by both

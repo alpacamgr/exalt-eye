@@ -37,7 +37,8 @@ from price_sources import (NinjaClient, RateLimited, TradeClient,
                            TradeUnavailable, format_price, format_total_price,
                            price_age_text)
 from screen_scan import ScanUnavailable, build_name_index, capture_screen, \
-    match_lines, merge_ocr_matches, merge_printed_unique_matches, \
+    consensus_printed_matches, match_lines, merge_ocr_matches, \
+    merge_printed_unique_matches, \
     ocr_image_line_boxes, ocr_left_panel_retry_lines, \
     unique_collection_matches
 from stash_scan import (DEBUG_PATH, INVENTORY_GEOMETRY, INVENTORY_REGION,
@@ -795,6 +796,11 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
         # Shift down 13: spec y = centre + 22.
         slots.append({**m, "rect": (anchors[id(m)],
                                     y + h / 2 + 2, 0, 22)})
+    if should_skip_reward_icon(printed, img_width):
+        # Printed panel is authoritative: world icon false-matches
+        # must not draw or steal the best-pick star (9d42: false
+        # starred 3.71 div in scenery, Fenumus rows unstarred).
+        return slots
     for s in icon_slots or []:
         if s.get("name") in ocr_names:
             continue
@@ -1849,21 +1855,23 @@ class Overlay:
                 or self._name_index[0] != ninja.fetched_at):
             self._name_index = (ninja.fetched_at,
                                 build_name_index(ninja.categories))
-        matches = []
+        variant_lists = []
         _t0 = time.monotonic()
         def _variant(variant):
             lines = ocr_left_panel_retry_lines(img, variant=variant)
             return match_lines(lines, self._name_index[1])
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=5) as pool:
             futs = {pool.submit(_variant, v): v
-                    for v in ("threshold", "gray", "raw")}
+                    for v in ("threshold", "gray", "raw",
+                              "text", "textthresh")}
             for fut, variant in futs.items():
                 try:
-                    matches = merge_ocr_matches(matches, fut.result())
+                    variant_lists.append(fut.result())
                 except Exception as e:  # noqa: BLE001
                     print(f"[ocr] left-panel retry ({variant}) "
                           f"failed: {e!r}")
-        print(f"[ocr] left-panel variants parallel: "
+        matches = consensus_printed_matches(variant_lists)
+        print(f"[ocr] left-panel consensus: "
               f"{len(matches)} printed hits in "
               f"{time.monotonic() - _t0:.2f}s")
         return matches
@@ -1915,8 +1923,9 @@ class Overlay:
                             self._name_index[1]
                             if self._name_index else
                             build_name_index(ninja.categories))
-                        ocr_state["matches"] = merge_ocr_matches(
-                            ocr_state["matches"], full)
+                        ocr_state["matches"] = \
+                            consensus_printed_matches(
+                                [ocr_state["matches"], full])
                     except Exception as e:  # noqa: BLE001
                         print(f"[ocr] full-screen merge failed: {e!r}")
                     ocr_state["seconds"] = time.monotonic() - _ot0
@@ -1961,19 +1970,21 @@ class Overlay:
                                 ocr_left_panel_retry_lines(
                                     img, variant=variant),
                                 self._name_index[1])
-                        with ThreadPoolExecutor(max_workers=2) as _p:
+                        _variant_lists = [ocr_state["matches"]]
+                        with ThreadPoolExecutor(max_workers=5) as _p:
                             _futs = {_p.submit(_rv, v): v for v in
-                                     ("threshold", "gray")}
+                                     ("threshold", "gray", "raw",
+                                      "text", "textthresh")}
                             for _fut, _variant in _futs.items():
                                 try:
-                                    ocr_state["matches"] = \
-                                        merge_ocr_matches(
-                                            ocr_state["matches"],
-                                            _fut.result())
+                                    _variant_lists.append(
+                                        _fut.result())
                                 except Exception as e:  # noqa: BLE001
                                     print(f"[ocr] left-panel retry "
                                           f"({_variant}) failed: {e!r}")
-                        print(f"[ocr] left-panel variants parallel: "
+                        ocr_state["matches"] = \
+                            consensus_printed_matches(_variant_lists)
+                        print(f"[ocr] left-panel consensus: "
                               f"{len(ocr_state['matches'])} printed "
                               f"hits in {time.monotonic() - _rt0:.2f}s")
                     ocr_state["seconds"] = time.monotonic() - _ot0
@@ -2032,10 +2043,14 @@ class Overlay:
                   f"ocr_alive={ocr_thread.is_alive()}")
             ocr_matches = ocr_state["matches"] if not ocr_thread.is_alive() else []
             ocr_error = ocr_state["error"]
-            if icon_result and not use_icon_result(
+            if icon_result and (should_skip_reward_icon(
+                    ocr_matches, img.width) or not use_icon_result(
                     len(ocr_matches),
-                    len(icon_result.get("matches") or [])):
-                icon_result = None  # sparse false matches, printed panel
+                    len(icon_result.get("matches") or []))):
+                # Printed panel: discard icon pass entirely, even
+                # >=3 matches — scenery can fake a grid and steal
+                # the star from the printed best row (9d42).
+                icon_result = None
             matches = merge_scan_matches(
                 ocr_matches,
                 icon_result["matches"] if icon_result else [])
