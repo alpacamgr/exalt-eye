@@ -303,7 +303,7 @@
 
   <figure style="margin:0">
     <div class="shot-frame" data-zoom><img src="hero-scan.jpg" alt="Path of Exile 2 with Exalt Eye active: price labels on stash and inventory items, with total-worth pills under each panel"></div>
-    <figcaption class="shot-caption">One <kbd>Ctrl</kbd>+<kbd>F</kbd> press (smart scan — <kbd>Alt</kbd>+<kbd>F</kbd> is the same): price labels on the stash and inventory, with total-worth pills underneath. Labels stay until you click — no timers rushing you. Click any screenshot to enlarge.</figcaption>
+    <figcaption class="shot-caption">One <kbd>Ctrl</kbd>+<kbd>F</kbd> press (smart scan): price labels on the stash and inventory, with total-worth pills underneath. Labels stay until you click — no timers rushing you. Click any screenshot to enlarge.</figcaption>
   </figure>
 </header>
 
@@ -322,7 +322,7 @@
       <div class="demo-frame">
         <video src="assets/demo.mp4" poster="assets/demo-poster.jpg" width="1280" height="538" autoplay muted loop playsinline preload="metadata" aria-label="Demo video: Exalt Eye logo intro, then pressing Ctrl+F prices every item in the stash and inventory with total-worth pills under each panel, ending on an alpha testers card"></video>
       </div>
-      <figcaption><kbd>Ctrl</kbd>+<kbd>F</kbd> — <strong>your whole stash + inventory, priced in about a second.</strong> Smart scan auto-detects the window; <kbd>Alt</kbd>+<kbd>F</kbd> does the same. Real capture, played slightly slowed so you can read the labels.</figcaption>
+      <figcaption><kbd>Ctrl</kbd>+<kbd>F</kbd> — <strong>your whole stash + inventory, priced in about a second.</strong> Smart scan auto-detects the window. Real capture, played slightly slowed so you can read the labels.</figcaption>
     </figure>
 
     <figure class="demo">
@@ -500,7 +500,7 @@
           <li><strong>Install the dependencies once:</strong> open a terminal in the unzipped folder and run <code>pip install -r requirements.txt</code>.</li>
           <li><strong>Launch it:</strong> on Windows, double-click <code>run.bat</code>; on Linux, run <code>./install.sh</code> once (installs Tesseract + dependencies), then <code>./run.sh</code>. Leave its console window open while you play.</li>
           <li><strong>Set Path of Exile 2 to Windowed Fullscreen</strong> (Options → Graphics) so the labels can draw over the game.</li>
-          <li><strong>Press <kbd>Ctrl</kbd>+<kbd>F</kbd> in game</strong> (<kbd>Alt</kbd>+<kbd>F</kbd> = same smart scan). The very first scan downloads the item icons, so give it a moment — after that, scans are fast.</li>
+          <li><strong>Press <kbd>Ctrl</kbd>+<kbd>F</kbd> in game</strong>. The very first scan downloads the item icons, so give it a moment — after that, scans are fast.</li>
         </ol>
       </div>
 
@@ -509,7 +509,7 @@
         <ul>
           <li><strong>Scans take a moment.</strong> Stash + inventory lands in about a second (see the demo above); bigger reward windows can take longer. That&rsquo;s alpha performance, not a freeze — speed optimization is ongoing, while keeping the one-read-per-key-press model GGG&rsquo;s policy requires. For scale, <strong>Exiled Exchange 2 (EE2)</strong> takes a moment to price-check <strong>one item</strong> with <kbd>Ctrl</kbd>+<kbd>D</kbd>; Exalt Eye is doing that job across the <strong>whole stash and inventory, or an entire reward window</strong>, in one press. Continuously recording the game to feel instant would break their TOS, so Exalt Eye won&rsquo;t do it.</li>
           <li><strong>Tested on 3440×1440 ultrawide.</strong> Other resolutions and UI scales are untested — labels may land in the wrong place. A screenshot of it happening is exactly what the alpha needs.</li>
-          <li><strong>Rare gear shows floor price only</strong> in scans, since a rare&rsquo;s value is in its rolls. Hover it and press <kbd>Ctrl</kbd>+<kbd>E</kbd> for a real, roll-aware value.</li>
+          <li><strong>Ctrl+F skips rare gear</strong> in scans, since a rare&rsquo;s value is in its rolls. Hover it and press <kbd>Ctrl</kbd>+<kbd>E</kbd> for a real, roll-aware value.</li>
           <li><strong>Prices refresh about hourly</strong> — that&rsquo;s how often poe.ninja updates upstream, so labels are estimates, not live quotes.</li>
           <li><strong>Python is required for now.</strong> A single-file download with nothing to install is on the roadmap once the alpha settles.</li>
         </ul>
