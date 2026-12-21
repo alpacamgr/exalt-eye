@@ -6,7 +6,7 @@ How it works:
 - Price check: you press ONE hotkey while hovering an item. The app sends
   Ctrl+C (the game's own copy-item shortcut), reads the clipboard text,
   and prices it via poe.ninja + the official trade API.
-- Smart scan (Ctrl+F, Alt+F = same scan, kept as an alias): ONE
+- Smart scan (Ctrl+F): ONE
   screenshot. Cheap probes on it (stash-region slots + inventory
   panel) decide stash+inventory vs reward/printed window; the
   other pass runs as fallback on the SAME screenshot if the first
@@ -59,7 +59,6 @@ DEFAULT_CONFIG = {
     "league": "Conquerors of Wraeclast",
     "hotkey_price_check": "ctrl+e",
     "hotkey_scan": "ctrl+f",
-    "hotkey_stash_scan": "alt+f",
     "hotkey_currency": "f6",
     "hotkey_expedition": "f7",
     "hotkey_ritual": "f8",
@@ -88,13 +87,13 @@ DEFAULT_CONFIG = {
     "opacity": 0.92,
     "stash_labels": True,       # price labels drawn on stash slots
     "stash_labels_unrecognized": False,  # "?" on unrecognized slots
-    # Alt+F / Ctrl+F results are labels-only by default: price
+    # Ctrl+F results are labels-only by default: price
     # labels on the slots + a total-worth pill at the bottom of
-    # the stash and inventory panels (Alt+F), star on the best
-    # reward pick (Ctrl+F). Set true to also open the full panel
+    # the stash and inventory panels, star on the best
+    # reward pick. Set true to also open the full panel
     # window with the sorted item list + totals.
     "show_scan_panel": False,
-    # Alt+F / Ctrl+F results: hide labels + panel on any mouse click
+    # Ctrl+F results: hide labels + panel on any mouse click
     # (e.g. swapping stash tab). Click-only by default — results stay
     # until a click (or Esc). A timeout is opt-in: it only applies
     # when "label_timeout_enabled" is true, so an old config carrying
@@ -116,6 +115,7 @@ def load_config() -> dict:
             pass
     else:
         CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    cfg.pop("hotkey_stash_scan", None)  # legacy Alt+F, removed
     return cfg
 
 
@@ -127,7 +127,6 @@ def load_config() -> dict:
 HOTKEY_ACTIONS = (
     ("hotkey_price_check", "Price check (hover item)"),
     ("hotkey_scan", "Smart scan (stash / reward / printed)"),
-    ("hotkey_stash_scan", "Smart scan (alias)"),
     ("hotkey_exchange", "Currency exchange helper"),
     ("hotkey_currency", "Currency panel"),
     ("hotkey_expedition", "Expedition panel"),
@@ -345,7 +344,7 @@ def save_hotkeys(hotkeys: dict, path=None) -> None:
 
 
 # --------------------------------------------------------------------------
-# Auto-hide for Alt+F / Ctrl+F results (labels + panel)
+# Auto-hide for Ctrl+F results (labels + panel)
 # --------------------------------------------------------------------------
 
 CLICK_GRACE_SECONDS = 0.3  # ignore clicks right after results appear
@@ -753,7 +752,7 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
     name — an icon false-match of the same name elsewhere must not
     steal/move its pill. Anything starting in the right inventory
     region (>72% width, same bound as REWARD_REGION) is ignored:
-    inventory is Alt+F territory, Ctrl+F stars the reward panel.
+    inventory is stash-scan territory, Ctrl+F stars the reward panel.
     OCR pills in one printed list share ONE x column: anchor =
     max text-right + 36, capped inside panel (Pierre 2026-12-20,
     image-fe6652d4: Chaos pill right edge ~812 vs Exalted ~874
@@ -1014,7 +1013,7 @@ class LabelOverlay:
             for x, y, w, h in unrecognized_rects:
                 c.create_text(x + w - 4, y + h - 2, text="?",
                               font=font, anchor="se", fill="#8a7f68")
-            # Total-worth pills: bigger, gold text — the Alt+F
+            # Total-worth pills: bigger, gold text — the Ctrl+F
             # headline numbers. Unstyled: 16pt, box sized to the
             # text, (x, y) = text bottom anchor. Styled
             # (font_size, box_height) — the inventory pill beside
@@ -1078,7 +1077,7 @@ class LootTracker:
     ToS-gray and unreliable): items land here via Ctrl+E price
     checks. Shift+F11 (or the panel button) closes the current
     map and starts the next, so div/hour and per-map totals are
-    real. Alt+F/Ctrl+F scans stay display-only (logging whole
+    real. Ctrl+F scans stay display-only (logging whole
     stash/inventory scans would double-count)."""
 
     def __init__(self, path=None):
@@ -1282,7 +1281,7 @@ class Overlay:
         self._stash_scanning = False
         self._templates = None  # (names, matrix, coarse, metas)
         self._name_index = None  # (fetched_at, index) for Ctrl+F matching
-        # Auto-hide state for Alt+F / Ctrl+F results (main thread only,
+        # Auto-hide state for Ctrl+F results (main thread only,
         # except _auto_hide_armed_at/_panel_bounds reads from the click
         # watcher thread — plain tuple/float reads, safe enough).
         self._auto_hide_token = 0
@@ -1421,7 +1420,7 @@ class Overlay:
 
     # ---------------------------------------------------------- auto-hide
     def _arm_auto_hide(self):
-        """Arm click hide for fresh Alt+F/Ctrl+F results.
+        """Arm click hide for fresh Ctrl+F results.
 
         Called on the main thread when final scan results show; a new
         scan re-arms, resetting the grace period (and the opt-in
@@ -1473,7 +1472,7 @@ class Overlay:
 
     def show(self, title: str, body: str, near_mouse: bool = True,
              auto_hide: bool = False, actions=None):
-        """Show the panel. auto_hide=True only for final Alt+F/Ctrl+F
+        """Show the panel. auto_hide=True only for final Ctrl+F
         results: arms click-to-hide (+ opt-in timeout timer).
         Any other panel (progress, price check, categories) disarms,
         so a stale scan timer never hides an unrelated panel."""
@@ -1525,7 +1524,7 @@ class Overlay:
 
     def _show_scan_results(self, specs, unrecognized, totals,
                            panel_title, panel_body):
-        """Final Alt+F / Ctrl+F results.
+        """Final Ctrl+F results.
 
         Default (show_scan_panel off): labels + total pills only,
         no panel window. With the config on, the full panel opens
@@ -1639,7 +1638,7 @@ class Overlay:
 
     # ---------------------------------------------------------- smart scan
     def smart_scan(self):
-        """Ctrl+F (Alt+F alias): one screenshot, auto-detect window.
+        """Ctrl+F: one screenshot, auto-detect window.
 
         Probes the screenshot (stash-region slots + inventory
         panel, see classify_smart_scan), then runs the stash+
@@ -2513,7 +2512,6 @@ class Overlay:
         return {
             "hotkey_price_check": self.price_check,
             "hotkey_scan": self.smart_scan,
-            "hotkey_stash_scan": self.smart_scan,  # alias, same scan
             "hotkey_exchange": self.exchange_panel,
             "hotkey_currency": self.currency_panel,
             "hotkey_expedition": self.expedition_panel,
