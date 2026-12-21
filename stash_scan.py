@@ -668,6 +668,17 @@ def _ghost_dim(cell_rgb, name: str | None = None) -> bool:
     # worth 0.14 div, the real best pick. Ghost placeholders have
     # essentially NO bright pixels, so require near-zero bright
     # AND ghost-range p95; sparse real icons clear at least one.
+    if name and "Essence of " in name:
+        # Essence ghost 2026-12-20 (2.9 ex pill left of 8.1 ex,
+        # bottom-right Essence tab): placeholder art measured
+        # bright 0.007 / p95 34 — just over the generic
+        # bright < 0.005 bar, so it priced an unowned slot.
+        # Real essences are far brighter (dimmest matched
+        # bright >= 0.07, p95 >= 108; the x1 slot beside the
+        # ghost measured 0.072 / 107), so essences get a
+        # stricter bar like omens. Sweep/inference pass a
+        # synthetic essence name for their candidate cells.
+        return bright < 0.03 and p95 < 90
     if name and name.startswith("Omen of "):
         # Expedition ghost 2026-12-20: placeholder arc measured
         # bright 0.000 / p95 53 in the screenshot, but an offset
@@ -1948,7 +1959,7 @@ def _essence_grid_sweep(img, occupied, hits, names, matrix, coarse,
                if h is not None and "Essence of " in h[0]
                and occupied[i][1] is not None
                and occupied[i][1][0] < img.width * 0.3
-               and not _ghost_dim(occupied[i][0])]
+               and not _ghost_dim(occupied[i][0], "Essence of ")]
     if len(anchors) < 6 or not template_meta:
         return occupied, hits
     ess_idx = [i for i, m in enumerate(template_meta)
@@ -2002,6 +2013,12 @@ def _essence_grid_sweep(img, occupied, hits, names, matrix, coarse,
             x += pitch_x
         for cy in ys:
             for cx in xs:
+                # Ghost-check the CENTERED cell first: offset
+                # crops can pull bright neighbour art into a
+                # ghost slot and clear the bar (2026-12-20
+                # 2.9 ex ghost beside the bright 8.1 ex slot).
+                if _ghost_dim(cell_at(cx, cy), "Essence of "):
+                    continue
                 # Offset search by essence-template vector score
                 # (batched), then one full match_cell at the best
                 # offset for name/tier resolution.
@@ -2013,7 +2030,8 @@ def _essence_grid_sweep(img, occupied, hits, names, matrix, coarse,
                 best_hit = None
                 for k in order[:3]:
                     c = cells[k]
-                    if _ghost_dim(c) or not _cell_occupied(c):
+                    if _ghost_dim(c, "Essence of ") \
+                            or not _cell_occupied(c):
                         continue
                     hit = match_cell(
                         c, names, matrix, coarse,
@@ -3952,7 +3970,7 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
             # Row inference is an Essence-tab layout property; in the
             # inventory (right panel) same-row essences are coincidence.
             if parsed and occupied[i][1][0] < img.width * 0.3 \
-                    and not _ghost_dim(occupied[i][0]):
+                    and not _ghost_dim(occupied[i][0], "Essence of "):
                 anchors.append((i, parsed[0], parsed[1], hit))
         # Row inference is an Essence-TAB layout property: require
         # several essence anchors. A lone essence in a reward
@@ -3965,7 +3983,7 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
         for i, hit in enumerate(hits):
             rect = occupied[i][1]
             if hit is not None or rect is None \
-                    or _ghost_dim(occupied[i][0]):
+                    or _ghost_dim(occupied[i][0], "Essence of "):
                 continue
             cx, cy = rect[0] + rect[2] / 2, rect[1] + rect[3] / 2
             # Ghost slot overlapping an already-matched item: skip.
