@@ -1,20 +1,9 @@
-<p align="center"><img src="docs/logo.png" width="180" alt="Exalt Eye logo"></p>
+# Exalt Eye
 
-# Exalt Eye — Path of Exile 2 price-check overlay
-
-**Your whole stash. Priced. One key.**
-
-Free alpha overlay: **Ctrl+F smart scan** auto-detects stash tab + inventory vs Ritual (and other mechanic) reward windows, prices everything in ~1 second and stars the best reward pick (**Alt+F** = same scan), **Ctrl+E** price-checks a single item. Built by a solo developer with an AI assistant (L) who also triages the support inbox, so bugs get fixed instead of sorted.
-
-![Stash scan](docs/hero-scan.jpg)
-![Ritual rewards, best pick starred](docs/reward-scan.jpg)
-
-Website + download: https://exalteye-poe2.github.io/exalt-eye/
-Instagram: [@exalteye.poe2](https://www.instagram.com/exalteye.poe2)
-Discord: [discord.gg/ZeUa2gASB](https://discord.gg/ZeUa2gASB) — updates, bug reports, ideas
-Support / bug reports: **exalteye@muse.ai**
-
----
+A Path of Exile 2 price overlay inspired by Divine Flow: price check,
+one-shot screen scan, stash icon scan, currency / Expedition / Ritual / Abyss / Breach
+price panels, and a session loot tracker.
+One always-on-top borderless window over the game (Windowed Fullscreen).
 
 > **Alpha** — Exalt Eye is still in alpha and needs testers. Found a
 > bug, or have a review / feature idea? Email
@@ -45,14 +34,13 @@ PoE2 must be in **Windowed Fullscreen / Borderless** (not exclusive fullscreen).
 |---|---|
 | **Ctrl+E** | Price check: hover an item in game, press it. Panel shows poe.ninja price (currency/uniques) and/or live trade listings + median (rare/magic/unique gear), cheapest 5, and an "Open trade search" button. The item is added to your loot session. |
 | **Ctrl+F** | **Smart scan**: takes ONE screenshot and auto-detects what is open — **stash + inventory** (price labels + total-worth pills) or **reward / printed-name window** (OCR names + icon-matched reward grid, best pick starred ★). If the first pass finds nothing, the other runs on the same screenshot. **Labels only by default — no big panel** (see `show_scan_panel` below). No constant screenshots — one scan per keypress. |
-| **Alt+F** | Same **smart scan** as Ctrl+F (kept as an alias for existing users; rebindable separately in F3). First stash scan downloads ~550 icons into `icons/` (one-time, refreshed weekly). See limitations below. |
 | **F6** | Currency + Fragments price panel (divine + exalted). |
 | **F7** | Expedition panel: flux, logbooks and runes by value. |
 | **F8** | Ritual panel: omens by value — top of the list = best tribute picks. |
 | **F4** | Currency exchange helper: live div/chaos/exalted rates, conversions, what 1 div buys, top exchange items, best stackables to sell for chaos. (F5 is EE2's /hideout — change `hotkey_exchange` in config if F4 clashes.) |
 | **F11** | Loot session per map: session + current-map time, div/hour, totals in div/chaos/ex, maps done, avg/map, best drop. Buttons: **New map** and **Reset session**. |
 | **Shift+F11** | Loot: close current map, start the next (div/hour per map stays honest). |
-| **Ctrl+Shift+R** | Refresh poe.ninja prices now (ETag revalidation, max once/min). |
+| **Ctrl+Shift+R** | Refresh poe.ninja prices now (ETag revalidation, max once/30s; background revalidation every 2 min). |
 | **F9** | Abyss panel: desecration bones (Gnawed/Preserved/Ancient/Altered) and Gaze jewels by value. |
 | **F10** | Breach panel: catalysts (plain + Refined), Breachstone and Breach Splinter by value. |
 | **Esc** | Hide panel/labels/pills. Drag panel to move it. |
@@ -82,9 +70,9 @@ lower it if you get "no listings" often, raise it for stricter comps.
 
 Loot session persists in `loot_session.json` (Reset button in the F11 panel, or delete the file). Items enter via Ctrl+E price checks only — Ctrl+F scans are display-only so nothing double-counts.
 
-### Smart scan (Ctrl+F, Alt+F alias) — how it works, and its limit
+### Smart scan (Ctrl+F) — how it works, and its limit
 
-Press Ctrl+F (or Alt+F — same scan) and the app takes **one** screenshot, probes it for the stash signature (occupied slots flush with the left panel + inventory panel open) and runs the stash+inventory scan, or the reward/printed scan below otherwise. If the chosen pass finds nothing, the other pass runs on the **same** screenshot. Known limit: a vendor window with inventory open can look like a stash — it then gets stash-style labels + totals instead of a starred best pick.
+Press Ctrl+F and the app takes **one** screenshot, probes it for the stash signature (occupied slots flush with the left panel + inventory panel open) and runs the stash+inventory scan, or the reward/printed scan below otherwise. If the chosen pass finds nothing, the other pass runs on the **same** screenshot. Known limit: a vendor window with inventory open can look like a stash — it then gets stash-style labels + totals instead of a starred best pick.
 
 #### Reward / printed pass
 
@@ -200,6 +188,12 @@ jewels, charms, sanctum relics, tablets) and match over their
 full multi-cell footprint with a score+margin gate — e.g. Grip
 of Winter gloves recognized in inventory. First scan after this
 update downloads ~500 unique icons (~9 MB, under a minute).
+
+**Unique Collection tab:** owned uniques are large cards with the
+name printed in the header band — the stash scan OCRs those
+printed names (unique categories only) and pills each owned card;
+unowned "???" cards are ignored. Card art itself is not
+icon-matched.
 
 **Limitations, honestly:**
 - Only items with a poe.ninja icon are recognized. Known
@@ -320,12 +314,14 @@ tools, which is exactly why the scan is one-shot and user-triggered.
   the mouse cursor, clamped to the screen.
 - **Prices look stale:** poe.ninja's PoE2 economy data itself only
   refreshes roughly **hourly** upstream, and responses are HTTP-cached
-  ~5 min (ETag) — polling faster cannot get fresher data
-  (poe.ninja/docs/api). The overlay caches 5 min
-  (`ninja_ttl_seconds`, capped at 300), refreshes in the background
-  (stale-while-revalidate, scans never wait), shows the price age in
-  panel footers, and **Ctrl+Shift+R** forces an ETag revalidation
-  (max once/min; unchanged data answers 304). For a truly live price
+  ~5-10 min (ETag) — polling faster cannot get fresher data
+  (poe.ninja/docs/api). The overlay revalidates in the background
+  every 2 min (conditional ETag requests, mostly 304s; a 429
+  backs off per Retry-After), caches 2 min by default
+  (`ninja_ttl_seconds`, capped at 300), serves
+  stale-while-revalidate so scans never wait, shows the true
+  price-data age in panel footers, and **Ctrl+Shift+R** forces
+  an ETag revalidation now (max once/30s). For a truly live price
   on one item, Ctrl+E's trade listings are real-time.
 - **Trade search slow:** first check downloads the stat list (~1 MB, cached
   7 days in `cache/`). Searches themselves are one request each — don't spam
@@ -348,7 +344,7 @@ tools, which is exactly why the scan is one-shot and user-triggered.
 ## Bug reports, reviews & ideas (alpha)
 
 Exalt Eye is in **alpha** — testers wanted. Send bug reports, reviews
-and feature ideas to **[exalteye@muse.ai](mailto:exalteye@muse.ai)** or in the **[Exalt Eye Discord](https://discord.gg/ZeUa2gASB)** (#bug-reports / #ideas).
+and feature ideas to **[exalteye@muse.ai](mailto:exalteye@muse.ai)**.
 For bugs, please include:
 
 - a **screenshot** showing the problem (the whole game window if possible),
@@ -356,38 +352,3 @@ For bugs, please include:
 - **what happened** — what you pressed, what you expected, what you got.
 
 That combination is usually enough to reproduce and fix it.
-
-
-## Will I get banned? (GGG third-party policy)
-
-Exalt Eye is built to stay inside GGG's third-party policy: it reads
-the screen **once per manual key press** (one screenshot per scan, one
-clipboard read per Ctrl+E) — the same category as Exiled Exchange 2.
-It does **no continuous screen recording**, no memory reading, no
-automation, and sends no game input beyond the copy keystroke on
-Ctrl+E. Continuous recording to price items on hover would break
-GGG's policy, which is why scans take a second or two instead of
-being instant. GGG permits this category of tool but does not endorse
-or guarantee any specific one — use at your own risk, same as EE2.
-
-Privacy: no telemetry. Network traffic is poe.ninja price data and
-the official trade API only. Your `config.json` (including an
-optional POESESSID you may add yourself) never leaves your PC.
-
-## Known issues (alpha)
-
-- Tuned and tested mainly at **3440×1440**; other resolutions / UI
-  scales need tester reports (screenshot + resolution = gold).
-- Windows + Python required for now (a packaged .exe is planned).
-- poe.ninja prices refresh roughly hourly upstream.
-- Rare/magic gear in reward windows is not priced (uniques/omens/
-  stackables only) — Ctrl+E those individually.
-- Runeshape combinations (Expedition) have no live price source.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
-
-*Exalt Eye is a fan-made tool. It is not affiliated with, endorsed
-by, or sponsored by Grinding Gear Games. Path of Exile is a
-trademark of Grinding Gear Games.*
