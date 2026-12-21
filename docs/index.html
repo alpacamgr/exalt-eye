@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<link rel="icon" type="image/webp" href="assets/logo.webp">
+<link rel="apple-touch-icon" href="assets/logo.webp">
+<title>Exalt Eye — Path of Exile 2 (PoE2) Price-Check Overlay | Whole Stash Priced</title>
+<meta name="description" content="Exalt Eye is a free Path of Exile 2 price-check overlay: Ctrl+F smart scan auto-detects stash/inventory vs reward window, prices everything, and stars the best reward pick. Alpha testers wanted.">
+<link rel="canonical" href="https://exalteye-poe2.github.io/exalt-eye/">
+<meta name="robots" content="index,follow">
+<meta name="keywords" content="Path of Exile 2, PoE2, price check overlay, stash pricing, reward pricing, Runeshape, Ritual, Expedition, poe.ninja">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Exalt Eye">
+<meta property="og:title" content="Exalt Eye — Path of Exile 2 price-check overlay">
+<meta property="og:description" content="One Ctrl+F press auto-detects stash or reward window and prices it all, best pick starred. Free alpha, GGG-policy safe.">
+<meta property="og:url" content="https://exalteye-poe2.github.io/exalt-eye/">
+<meta property="og:image" content="https://exalteye-poe2.github.io/exalt-eye/hero-scan.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Exalt Eye — PoE2 price-check overlay">
+<meta name="twitter:description" content="Whole stash priced in ~1s. Best reward for every mechanic starred. Free alpha.">
+<meta name="twitter:image" content="https://exalteye-poe2.github.io/exalt-eye/hero-scan.jpg">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Exalt Eye","applicationCategory":"GameApplication","operatingSystem":"Windows, Linux","description":"Free Path of Exile 2 price-check overlay: whole-stash pricing and best reward for every mechanic starred.","url":"https://exalteye-poe2.github.io/exalt-eye/","downloadUrl":"https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=Alegreya+Sans:ital,wght@0,400;0,500;0,700;1,400&display=swap" rel="stylesheet">
+<style>
+  :root{
+    color-scheme: dark;
+    --bg:#0c0a08;
+    --bg2:#14100c;
+    --panel:#1a1510;
+    --panel2:#211a13;
+    --line:#3a2f21;
+    --line-soft:#2a2117;
+    --gold:#c9a45c;
+    --gold-bright:#e8c87e;
+    --gold-dim:#8a7143;
+    --text:#e6dcc8;
+    --muted:#a99a7f;
+    --faint:#7d7059;
+    --radius:10px;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  @media (prefers-reduced-motion: reduce){ html{scroll-behavior:auto} *{transition:none!important} }
+  body{
+    margin:0;background:var(--bg);color:var(--text);
+    font-family:"Alegreya Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+    font-size:17px;line-height:1.55;
+    background-image:radial-gradient(1100px 520px at 50% -120px, rgba(201,164,92,.14), transparent 65%);
+    padding-bottom:max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
+  }
+  h1,h2,h3{font-family:"Cinzel",serif;font-weight:600;letter-spacing:.02em;color:var(--gold-bright);margin:0}
+  a{color:var(--gold-bright)}
+  .wrap{max-width:1080px;margin:0 auto;padding:0 20px}
+  section{padding:56px 0}
+  .rule{height:1px;background:linear-gradient(90deg,transparent,var(--line),transparent);border:0;margin:0}
+
+  /* ---------- hero ---------- */
+  .hero{padding:64px 0 44px;text-align:center}
+  .hero-title{display:flex;align-items:center;justify-content:center;gap:clamp(10px,2.5vw,22px)}
+  .hero-logo{
+    width:clamp(104px,16vw,152px);height:clamp(78px,12vw,114px);flex:none;
+    object-fit:cover;object-position:50% 47%;mix-blend-mode:screen;
+  }
+  @media (max-width:520px){
+    .hero-title{flex-direction:column;gap:4px}
+    .hero-logo{width:132px;height:99px}
+  }
+  .alpha-badge{
+    display:inline-block;font-size:13px;font-weight:700;letter-spacing:.22em;text-transform:uppercase;
+    color:#14100a;background:linear-gradient(180deg,var(--gold-bright),var(--gold));
+    padding:5px 14px 4px;border-radius:999px;margin-bottom:18px;
+  }
+  .hero h1{font-size:clamp(44px,8vw,76px);line-height:1.05;text-transform:uppercase}
+  .hero .tagline{font-size:clamp(19px,3vw,24px);color:var(--text);margin:16px auto 6px;max-width:640px}
+  .hero .sub{color:var(--muted);max-width:620px;margin:0 auto}
+  .cta-row{display:flex;flex-wrap:wrap;gap:14px;justify-content:center;margin:30px 0 10px}
+  .btn{
+    display:inline-flex;align-items:center;gap:10px;min-height:50px;padding:12px 26px;border-radius:8px;
+    font-weight:700;font-size:17px;text-decoration:none;transition:filter .15s ease;
+  }
+  .btn-download{background:linear-gradient(180deg,var(--gold-bright),var(--gold));color:#1a130a;box-shadow:0 4px 22px rgba(201,164,92,.25)}
+  .btn-download:hover{filter:brightness(1.08)}
+  .btn-ghost{border:1px solid var(--line);color:var(--gold-bright);background:rgba(201,164,92,.05)}
+  .btn-ghost:hover{border-color:var(--gold-dim)}
+  .dl-note{color:var(--faint);font-size:14.5px;max-width:560px;margin:6px auto 0}
+  .shot-frame{
+    margin:38px auto 0;max-width:1020px;border:1px solid var(--line);border-radius:var(--radius);
+    overflow:hidden;background:#000;box-shadow:0 24px 60px rgba(0,0,0,.55);cursor:zoom-in;
+  }
+  .shot-frame img{display:block;width:100%;height:auto}
+  .shot-caption{color:var(--faint);font-size:14.5px;margin:12px auto 0;max-width:720px}
+  .demos{display:grid;grid-template-columns:1fr 1fr;gap:20px;max-width:1020px;margin:0 auto 36px;align-items:start}
+  @media (max-width:860px){
+    .demos{grid-template-columns:1fr}
+    .demo{width:100%;max-width:640px;margin:0 auto}
+  }
+  .demo{margin:0}
+  .demo-frame{
+    border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;background:#000;
+    box-shadow:0 24px 60px rgba(0,0,0,.55);
+  }
+  .demo-frame video{display:block;width:100%;height:auto;aspect-ratio:1280/538}
+  .demo figcaption{color:var(--muted);font-size:15.5px;margin-top:12px;text-align:center}
+  .demo figcaption strong{color:var(--text)}
+  kbd{
+    font-family:inherit;font-size:.86em;font-weight:700;color:var(--gold-bright);
+    background:var(--panel2);border:1px solid var(--line);border-bottom-width:2px;
+    border-radius:5px;padding:1px 7px;white-space:nowrap;
+  }
+
+  /* ---------- sections ---------- */
+  .section-head{text-align:center;max-width:680px;margin:0 auto 36px}
+  .section-head h2{font-size:clamp(28px,4.5vw,38px);text-transform:uppercase}
+  .section-head p{color:var(--muted);margin:10px 0 0}
+  .ornament{display:flex;align-items:center;gap:12px;justify-content:center;margin-top:16px;color:var(--gold-dim)}
+  .ornament::before,.ornament::after{content:"";height:1px;width:72px;background:linear-gradient(90deg,transparent,var(--gold-dim))}
+  .ornament::after{background:linear-gradient(90deg,var(--gold-dim),transparent)}
+
+  .features{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  @media (max-width:860px){.features{grid-template-columns:repeat(2,1fr)}}
+  @media (max-width:560px){.features{grid-template-columns:1fr}}
+  .feature{background:var(--panel);border:1px solid var(--line-soft);border-radius:var(--radius);padding:22px}
+  .feature .keys{margin-bottom:12px}
+  .feature h3{font-size:19px;margin-bottom:8px}
+  .feature p{margin:0;color:var(--muted);font-size:15.5px}
+  .feature p strong{color:var(--text)}
+  .also{
+    margin-top:16px;background:var(--bg2);border:1px solid var(--line-soft);border-radius:var(--radius);
+    padding:18px 22px;color:var(--muted);font-size:15.5px;text-align:center;
+  }
+  .also strong{color:var(--gold-bright)}
+
+  .shots{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;align-items:start;margin-top:36px}
+  @media (max-width:860px){
+    .shots{grid-template-columns:1fr}
+    .shots figure{width:100%;max-width:540px;margin:0 auto}
+  }
+  .shots figure{margin:0}
+  .shots .shot-frame{margin-top:0}
+  .shots figcaption{color:var(--muted);font-size:15px;margin-top:12px;text-align:center}
+  .shots figcaption strong{color:var(--text)}
+
+  /* ---------- hotkeys ---------- */
+  .table-scroll{border:1px solid var(--line-soft);border-radius:var(--radius);overflow:hidden;background:var(--panel)}
+  .keys-table{width:100%;border-collapse:collapse}
+  .keys-table th,.keys-table td{padding:13px 18px;text-align:left;vertical-align:top}
+  .keys-table thead th{font-family:"Cinzel",serif;font-size:14px;letter-spacing:.12em;text-transform:uppercase;color:var(--gold);background:var(--panel2);border-bottom:1px solid var(--line)}
+  .keys-table tbody tr+tr td{border-top:1px solid var(--line-soft)}
+  .keys-table td:first-child{white-space:nowrap;width:200px}
+  .keys-table td:last-child{color:var(--muted)}
+  .keys-table td:last-child strong{color:var(--text)}
+  @media (max-width:560px){
+    .keys-table td:first-child{width:auto;white-space:normal}
+    .keys-table th,.keys-table td{padding:11px 12px}
+  }
+  .keys-note{text-align:center;color:var(--muted);margin-top:18px}
+  .keys-note strong{color:var(--gold-bright)}
+
+  /* ---------- how it works ---------- */
+  .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  @media (max-width:760px){.steps{grid-template-columns:1fr}}
+  .step{background:var(--panel);border:1px solid var(--line-soft);border-radius:var(--radius);padding:24px 22px}
+  .step .num{
+    font-family:"Cinzel",serif;font-size:30px;color:var(--gold);line-height:1;
+    width:52px;height:52px;border:1px solid var(--line);border-radius:50%;
+    display:flex;align-items:center;justify-content:center;margin-bottom:16px;background:var(--bg2);
+  }
+  .step h3{font-size:19px;margin-bottom:8px}
+  .step p{margin:0;color:var(--muted);font-size:15.5px}
+  .step p strong{color:var(--text)}
+  .policy{
+    margin-top:16px;border:1px solid var(--line);border-radius:var(--radius);padding:24px 26px;
+    background:linear-gradient(180deg,rgba(201,164,92,.07),rgba(201,164,92,.02));
+  }
+  .policy h3{font-size:20px;margin-bottom:10px}
+  .policy p{margin:12px 0 0;color:var(--muted)}
+  .policy strong{color:var(--text)}
+  .policy ul{margin:0;padding-left:20px;color:var(--muted)}
+  .policy li{margin:5px 0}
+
+
+  /* ---------- install & known issues ---------- */
+  .install-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+  @media (max-width:820px){.install-grid{grid-template-columns:1fr}}
+  .install-box,.issues-box{background:var(--panel);border:1px solid var(--line-soft);border-radius:var(--radius);padding:26px}
+  .install-box h3,.issues-box h3{font-size:21px;margin-bottom:16px}
+  .install-steps{margin:0;padding:0;list-style:none;counter-reset:install}
+  .install-steps li{counter-increment:install;position:relative;padding:0 0 16px 46px;color:var(--muted)}
+  .install-steps li:last-child{padding-bottom:0}
+  .install-steps li::before{
+    content:counter(install);position:absolute;left:0;top:-2px;width:32px;height:32px;border-radius:50%;
+    border:1px solid var(--line);background:var(--bg2);color:var(--gold);
+    font-family:"Cinzel",serif;font-size:16px;display:flex;align-items:center;justify-content:center;
+  }
+  .install-steps strong{color:var(--text)}
+  .install-steps code,.issues-box code{
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em;color:var(--gold-bright);
+    background:var(--bg2);border:1px solid var(--line-soft);border-radius:5px;padding:1px 6px;overflow-wrap:anywhere;
+  }
+  .issues-box ul{margin:0;padding-left:20px;color:var(--muted)}
+  .issues-box li{margin:10px 0}
+  .issues-box li strong{color:var(--text)}
+  .issues-box p{color:var(--muted);margin:16px 0 0}
+
+  /* ---------- alpha ---------- */
+  .alpha-box{
+    border:1px solid var(--gold-dim);border-radius:14px;padding:34px 30px;
+    background:radial-gradient(700px 300px at 50% -80px, rgba(201,164,92,.16), transparent 70%), var(--panel);
+  }
+  @media (max-width:560px){.alpha-box{padding:26px 20px}}
+  .alpha-box h2{text-align:center;font-size:clamp(28px,4.5vw,38px);text-transform:uppercase}
+  .alpha-box .lede{text-align:center;color:var(--muted);max-width:640px;margin:12px auto 28px}
+  .alpha-box .lede strong{color:var(--text)}
+  .alpha-grid{display:grid;grid-template-columns:1fr 1fr;gap:26px}
+  @media (max-width:720px){.alpha-grid{grid-template-columns:1fr}}
+  .alpha-grid h3{font-size:18px;margin-bottom:12px}
+  .alpha-grid ul{margin:0;padding-left:20px;color:var(--muted)}
+  .alpha-grid li{margin:7px 0}
+  .alpha-grid li strong{color:var(--text)}
+  .alpha-cta{text-align:center;margin-top:30px}
+  .alpha-cta .btn{margin:4px 6px}
+  .support-line{color:var(--muted);margin:14px auto 0;max-width:620px}
+  .support-line a{font-weight:700;overflow-wrap:anywhere}
+  .solo-note{color:var(--muted);margin:12px auto 0;max-width:660px;font-size:15.5px}
+  .solo-note strong{color:var(--text)}
+  .l-note{
+    display:flex;align-items:center;gap:18px;max-width:660px;margin:22px auto 0;
+    text-align:left;padding:16px 18px;border:1px solid var(--line-soft);
+    border-radius:var(--radius);background:rgba(12,10,8,.45);
+  }
+  .l-avatar{
+    width:76px;height:76px;flex:none;border-radius:50%;object-fit:cover;
+    border:2px solid var(--gold-dim);background:#fff;
+  }
+  .l-caption{margin:0;color:var(--text);font-size:16px;line-height:1.4}
+  .l-caption strong{font-family:"Cinzel",serif;color:var(--gold-bright);font-size:19px}
+  .l-caption span{color:var(--muted)}
+  .l-note .solo-note{margin:6px 0 0;max-width:none}
+  @media (max-width:520px){
+    .l-note{flex-direction:column;text-align:center;gap:12px;padding:18px 16px}
+    .l-avatar{width:84px;height:84px}
+  }
+  footer .support-line{margin:0 auto 16px;color:var(--muted)}
+  footer .solo-note{margin:0 auto 16px;font-size:14.5px}
+
+  /* ---------- os download table ---------- */
+  .os-table-wrap{max-width:780px;margin:0 auto 28px;overflow-x:auto}
+  .os-table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line-soft);border-radius:var(--radius);overflow:hidden}
+  .os-table th,.os-table td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--line-soft);vertical-align:top}
+  .os-table th{color:var(--gold);font-size:13px;letter-spacing:.08em;text-transform:uppercase}
+  .os-table td{color:var(--muted)}
+  .os-table td strong{color:var(--text)}
+  .os-table tr:last-child td{border-bottom:0}
+  .os-note{max-width:780px;margin:10px auto 0;color:var(--muted);text-align:center}
+  /* ---------- faq ---------- */
+  .faq{max-width:780px;margin:0 auto}
+  .faq details{background:var(--panel);border:1px solid var(--line-soft);border-radius:var(--radius);margin-bottom:10px}
+  .faq summary{
+    cursor:pointer;padding:17px 20px;font-weight:700;font-size:16.5px;color:var(--text);
+    list-style:none;display:flex;justify-content:space-between;align-items:center;gap:16px;min-height:36px;
+  }
+  .faq summary::-webkit-details-marker{display:none}
+  .faq summary::after{content:"+";color:var(--gold);font-size:22px;line-height:1;flex:none}
+  .faq details[open] summary::after{content:"–"}
+  .faq .answer{padding:0 20px 18px;color:var(--muted)}
+  .faq .answer p{margin:0 0 10px}
+  .faq .answer p:last-child{margin-bottom:0}
+  .faq .answer strong{color:var(--text)}
+
+  footer{padding:40px 0 56px;text-align:center;color:var(--faint);font-size:14.5px}
+  footer .foot-name{font-family:"Cinzel",serif;color:var(--gold-dim);letter-spacing:.18em;text-transform:uppercase;font-size:15px;margin-bottom:12px}
+  footer p{max-width:680px;margin:0 auto 8px}
+
+  /* ---------- lightbox ---------- */
+  .lightbox{
+    position:fixed;inset:0;background:rgba(5,4,3,.93);z-index:50;display:none;
+    align-items:center;justify-content:center;padding:20px;cursor:zoom-out;
+  }
+  .lightbox.open{display:flex}
+  .lightbox img{max-width:100%;max-height:100%;border:1px solid var(--line);border-radius:8px}
+</style>
+</head>
+<body>
+
+<header class="hero wrap">
+  <div><span class="alpha-badge">Alpha — testers wanted</span></div>
+  <div class="hero-title">
+    <img class="hero-logo" src="assets/logo.webp" alt="Exalt Eye logo — a golden eye with an exalted orb for its iris" width="152" height="114">
+    <h1>Exalt Eye</h1>
+  </div>
+  <p class="tagline">See what your stash is worth. Instantly.</p>
+  <p class="sub">A price overlay for <strong>Path of Exile&nbsp;2</strong>. Press one key and every recognized item in your stash, inventory, or reward window gets its market price drawn right on it — plus a running total of what it&rsquo;s all worth.</p>
+  <div class="cta-row">
+    <a class="btn btn-download" href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">Download for Windows — Alpha v0.1</a>
+    <a class="btn btn-download" href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">Download for Linux — Alpha v0.1</a>
+    <a class="btn btn-ghost" href="#alpha">Become a tester</a>
+  </div>
+  <p class="dl-note"><strong>Windows</strong> (<code>exalt-eye-windows-v0.1-alpha.zip</code>) &amp; <strong>Linux alpha</strong> (<code>exalt-eye-linux-v0.1-alpha.zip</code>) · Alpha v0.1, hosted on <a href="https://github.com/exalteye-poe2/exalt-eye/releases" target="_blank" rel="noopener">GitHub Releases</a>. Python is required for now — <a href="#install">install steps are below</a>. New alpha builds land on GitHub, so grab a fresh copy if yours is more than a few days old.</p>
+
+  <figure style="margin:0">
+    <div class="shot-frame" data-zoom><img src="hero-scan.jpg" alt="Path of Exile 2 with Exalt Eye active: price labels on stash and inventory items, with total-worth pills under each panel"></div>
+    <figcaption class="shot-caption">One <kbd>Ctrl</kbd>+<kbd>F</kbd> press (smart scan — <kbd>Alt</kbd>+<kbd>F</kbd> is the same): price labels on the stash and inventory, with total-worth pills underneath. Labels stay until you click — no timers rushing you. Click any screenshot to enlarge.</figcaption>
+  </figure>
+</header>
+
+<hr class="rule">
+
+<section id="features">
+  <div class="wrap">
+    <div class="section-head">
+      <h2>What it does</h2>
+      <p>Everything is one keypress away, and every key can be rebound to whatever suits your hand.</p>
+      <div class="ornament" aria-hidden="true">◆</div>
+    </div>
+
+    <div class="demos">
+    <figure class="demo">
+      <div class="demo-frame">
+        <video src="assets/demo.mp4" poster="assets/demo-poster.jpg" width="1280" height="538" autoplay muted loop playsinline preload="metadata" aria-label="Demo video: Exalt Eye logo intro, then pressing Ctrl+F prices every item in the stash and inventory with total-worth pills under each panel, ending on an alpha testers card"></video>
+      </div>
+      <figcaption><kbd>Ctrl</kbd>+<kbd>F</kbd> — <strong>your whole stash + inventory, priced in about a second.</strong> Smart scan auto-detects the window; <kbd>Alt</kbd>+<kbd>F</kbd> does the same. Real capture, played slightly slowed so you can read the labels.</figcaption>
+    </figure>
+
+    <figure class="demo">
+      <div class="demo-frame">
+        <video src="assets/demo-ritual.mp4" poster="assets/demo-ritual-poster.jpg" width="1280" height="538" autoplay muted loop playsinline preload="metadata" aria-label="Demo video: pressing Ctrl+F on any mechanic reward window prices every unique and omen, with the best pick starred"></video>
+      </div>
+      <figcaption>Same <kbd>Ctrl</kbd>+<kbd>F</kbd> on a reward window — <strong>every mechanic reward priced, best pick starred ★.</strong> Real capture; the scan wait is sped up in this clip.</figcaption>
+    </figure>
+    </div>
+
+    <div class="features">
+      <article class="feature">
+        <div class="keys"><kbd>Ctrl</kbd>+<kbd>F</kbd></div>
+        <h3>Smart scan: stash &amp; inventory</h3>
+        <p>Scans both panels at once and draws a <strong>price label on every recognized item</strong>, with total-worth pills under your stash and inventory. Spot the div hiding in a pile of exalts at a glance.</p>
+      </article>
+      <article class="feature">
+        <div class="keys"><kbd>Ctrl</kbd>+<kbd>F</kbd></div>
+        <h3>Smart scan: reward windows</h3>
+        <p>The same Ctrl+F auto-detects the window — Ritual, Expedition, and other reward windows get the same treatment — every choice priced, and the <strong>best pick starred ★</strong> so you never leave currency on the table.</p>
+      </article>
+      <article class="feature">
+        <div class="keys"><kbd>Ctrl</kbd>+<kbd>E</kbd></div>
+        <h3>Hover price check</h3>
+        <p>Point at an item and price-check it properly: <strong>poe.ninja</strong> values, plus live listings from the <strong>official trade API</strong> for rare gear where rolls matter.</p>
+      </article>
+      <article class="feature">
+        <div class="keys"><kbd>F4</kbd></div>
+        <h3>Currency exchange helper</h3>
+        <p>Current exchange rates from the latest poe.ninja update, what one divine buys, and the <strong>best stackables to sell for chaos</strong> — so you convert at the right rate instead of guessing.</p>
+      </article>
+      <article class="feature">
+        <div class="keys"><kbd>F6</kbd>–<kbd>F10</kbd></div>
+        <h3>Category price panels</h3>
+        <p>Quick reference panels for <strong>currency, Expedition, Ritual, Abyss, and Breach</strong> — the going rates for a whole category without opening a browser.</p>
+      </article>
+      <article class="feature">
+        <div class="keys"><kbd>F11</kbd></div>
+        <h3>Loot session tracker</h3>
+        <p>Tracks your farming per map: <strong>divines per hour</strong>, current map time and total, average per map, and your best drop of the session.</p>
+      </article>
+    </div>
+
+    <p class="also">Also priced: <strong>every unique</strong> (at floor price), <strong>uncut gems, essences, runes, tablets, and omens</strong>. Prices are shown in the denomination that makes sense — <strong>div → chaos → exalted</strong> — and labels close on click, when <em>you</em> say so.</p>
+
+    <div class="shots">
+      <figure>
+        <div class="shot-frame" data-zoom><img src="stash-scan.jpg" alt="Close-up of a stash tab with Exalt Eye price labels under each currency stack and a Stash: 3.84 div total pill below" loading="lazy"></div>
+        <figcaption><strong>Stash scan</strong> — every stack priced, total worth underneath.</figcaption>
+      </figure>
+      <figure>
+        <div class="shot-frame" data-zoom><img src="assets/inventory-scan.jpg" alt="Close-up of an inventory with Exalt Eye price labels on loot and an Inventory total pill aligned with the gold counter" loading="lazy"></div>
+        <figcaption><strong>Inventory scan</strong> — loot priced in place, total beside your gold.</figcaption>
+      </figure>
+      <figure>
+        <div class="shot-frame" data-zoom><img src="reward-scan.jpg" alt="Ritual Favours reward window with Exalt Eye price labels on every item and the best pick starred: Omen of Amelioration at 3.2 chaos" loading="lazy"></div>
+        <figcaption><strong>Reward scan</strong> — <kbd>Ctrl</kbd>+<kbd>F</kbd> prices every mechanic reward (Ritual shown), best pick starred ★ (here, an Omen of Amelioration at 3.2 chaos).</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<hr class="rule">
+
+<section id="hotkeys">
+  <div class="wrap">
+    <div class="section-head">
+      <h2>Hotkeys</h2>
+      <p>Defaults below — all of them can be changed in the built-in keybind editor.</p>
+      <div class="ornament" aria-hidden="true">◆</div>
+    </div>
+
+    <div class="table-scroll">
+    <table class="keys-table">
+      <thead><tr><th>Key</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td><strong>Smart scan</strong> — auto-detects stash + inventory (labels + total pills) vs reward window (Ritual / Expedition / etc., best pick starred ★)</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>E</kbd></td><td><strong>Price check</strong> the item under your cursor (poe.ninja + trade API for rares)</td></tr>
+        <tr><td><kbd>F3</kbd></td><td><strong>Keybind editor</strong> — click an action, press your combo, done</td></tr>
+        <tr><td><kbd>F4</kbd></td><td><strong>Currency exchange helper</strong> — rates and best things to sell</td></tr>
+        <tr><td><kbd>F6</kbd></td><td><strong>Currency panel</strong> — currency + fragments by value</td></tr>
+        <tr><td><kbd>F7</kbd></td><td><strong>Expedition panel</strong> — flux, logbooks and runes by value</td></tr>
+        <tr><td><kbd>F8</kbd></td><td><strong>Ritual panel</strong> — omens by value, best tribute picks on top</td></tr>
+        <tr><td><kbd>F9</kbd></td><td><strong>Abyss panel</strong> — desecration bones and Gaze jewels by value</td></tr>
+        <tr><td><kbd>F10</kbd></td><td><strong>Breach panel</strong> — catalysts, Breachstone and splinters by value</td></tr>
+        <tr><td><kbd>F11</kbd></td><td><strong>Loot session</strong> — div/hour, per-map totals, best drop</td></tr>
+        <tr><td><kbd>Shift</kbd>+<kbd>F11</kbd></td><td><strong>New map</strong> — start the next map in your loot session</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd></td><td><strong>Refresh prices</strong> now (panels also show how old the prices are)</td></tr>
+        <tr><td><kbd>Esc</kbd> / click</td><td><strong>Close labels</strong> — they never time out on their own</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="keys-note">Don&rsquo;t like a bind? <strong>Every key is customizable</strong> in the <kbd>F3</kbd> editor, applied live, with warnings if you collide with another tool&rsquo;s hotkeys.</p>
+  </div>
+</section>
+
+<hr class="rule">
+
+<section id="how">
+  <div class="wrap">
+    <div class="section-head">
+      <h2>How it works</h2>
+      <p>No magic, no game-file snooping — just your screen, read once when you ask.</p>
+      <div class="ornament" aria-hidden="true">◆</div>
+    </div>
+
+    <div class="steps">
+      <div class="step">
+        <div class="num">1</div>
+        <h3>You press a key</h3>
+        <p>Exalt Eye takes <strong>one screenshot</strong> of your game at that moment. Nothing is watched in the background between presses.</p>
+      </div>
+      <div class="step">
+        <div class="num">2</div>
+        <h3>It recognizes your items</h3>
+        <p><strong>Icon template matching</strong> identifies items by their art — including all 1,100+ uniques — and <strong>OCR</strong> reads stack sizes and text where needed.</p>
+      </div>
+      <div class="step">
+        <div class="num">3</div>
+        <h3>Prices are drawn on top</h3>
+        <p>Values come from <strong>poe.ninja</strong> (refreshed about hourly upstream) and, for rare gear, live listings from the <strong>official trade API</strong>. Labels appear over your items until you click them away.</p>
+      </div>
+    </div>
+
+    <div class="policy">
+      <h3>Why isn&rsquo;t it instant like a hover tool?</h3>
+      <p>Because instant hover pricing requires <strong>continuously recording and reading your game screen</strong> so the answer is ready before you ask — and that <strong>goes against GGG&rsquo;s third-party policy and Terms of Service</strong>. Under GGG&rsquo;s rules, a tool may only read your screen or clipboard <strong>once per manual key press</strong>. Exalt Eye refuses to record your game continuously for exactly that reason: it waits for you to press a key, reads once, recognizes what&rsquo;s there, and draws the prices.</p>
+      <ul>
+        <li><strong>One read per manual key press</strong> — that&rsquo;s what GGG&rsquo;s policy allows. No continuous recording, no hover-watching between presses.</li>
+        <li><strong>No memory reading</strong>, no game-file modification, nothing injected into the client.</li>
+        <li><strong>No automation</strong> — Exalt Eye never clicks, types, or plays for you. It only shows you prices.</li>
+      </ul>
+      <p>Think of the widely used <strong>Exiled Exchange 2 (EE2)</strong>: press <kbd>Ctrl</kbd>+<kbd>D</kbd> and it price-checks <strong>one item</strong> — and even that takes a moment. Exalt Eye follows the same one-press principle, but applies it to <strong>your whole stash, inventory, or reward window at once</strong>, recognizing and pricing everything on screen instead of a single hovered item. That much larger job is why a scan takes longer.</p>
+      <p>That&rsquo;s the tradeoff: a scan takes a moment — about a second for stash + inventory in the demo above — but Exalt Eye stays inside <strong>GGG&rsquo;s third-party policy/TOS</strong> and your account stays on the safe side of the rules. Scan speed keeps being optimized throughout the alpha — the one-press model isn&rsquo;t changing, because the alternative breaks GGG&rsquo;s rules and puts your account at risk.</p>
+      <p>As with any third-party tool, you use it at your own risk — but staying inside the lines Grinding Gear Games publishes for tools like this is a design requirement, not an afterthought.</p>
+    </div>
+  </div>
+</section>
+
+<hr class="rule">
+
+<section id="install">
+  <div class="wrap">
+    <div class="section-head">
+      <h2>Install</h2>
+      <p>Five minutes, once. Pick your OS below — Windows launches with <code>run.bat</code>, Linux with <code>./run.sh</code>.</p>
+      <div class="ornament" aria-hidden="true">◆</div>
+    </div>
+
+    <div class="os-table-wrap">
+      <table class="os-table">
+        <thead><tr><th>OS</th><th>File on the release page</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>Windows</strong></td>
+            <td><code>exalt-eye-windows-v0.1-alpha.zip</code></td>
+            <td>The original/main build. Windows OCR, launch with <code>run.bat</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Linux</strong></td>
+            <td><code>exalt-eye-linux-v0.1-alpha.zip</code></td>
+            <td>Linux alpha. Tesseract OCR, <code>./install.sh</code> + <code>./run.sh</code>. X11 session recommended; Heroic/Proton/Wine for the game is fine (see FAQ).</td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="os-note">Two different builds — pick the zip for your OS and don&rsquo;t mix files between them. Both buttons open the same GitHub release page in a new tab.</p>
+    </div>
+
+    <div class="install-grid">
+      <div class="install-box">
+        <h3>Getting set up</h3>
+        <ol class="install-steps">
+          <li><strong>Install Python</strong> from <a href="https://www.python.org" target="_blank" rel="noopener">python.org</a> — and on the first installer screen, tick <strong>&ldquo;Add python.exe to PATH&rdquo;</strong> before clicking Install.</li>
+          <li><strong>Download and unzip</strong> your OS build from the <a href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">GitHub release page</a> — <code>exalt-eye-windows-v0.1-alpha.zip</code> on Windows, <code>exalt-eye-linux-v0.1-alpha.zip</code> on Linux — anywhere you like (your Desktop is fine).</li>
+          <li><strong>Install the dependencies once:</strong> open a terminal in the unzipped folder and run <code>pip install -r requirements.txt</code>.</li>
+          <li><strong>Launch it:</strong> on Windows, double-click <code>run.bat</code>; on Linux, run <code>./install.sh</code> once (installs Tesseract + dependencies), then <code>./run.sh</code>. Leave its console window open while you play.</li>
+          <li><strong>Set Path of Exile 2 to Windowed Fullscreen</strong> (Options → Graphics) so the labels can draw over the game.</li>
+          <li><strong>Press <kbd>Ctrl</kbd>+<kbd>F</kbd> in game</strong> (<kbd>Alt</kbd>+<kbd>F</kbd> = same smart scan). The very first scan downloads the item icons, so give it a moment — after that, scans are fast.</li>
+        </ol>
+      </div>
+
+      <div class="issues-box">
+        <h3>Known issues</h3>
+        <ul>
+          <li><strong>Scans take a moment.</strong> Stash + inventory lands in about a second (see the demo above); bigger reward windows can take longer. That&rsquo;s alpha performance, not a freeze — speed optimization is ongoing, while keeping the one-read-per-key-press model GGG&rsquo;s policy requires. For scale, <strong>Exiled Exchange 2 (EE2)</strong> takes a moment to price-check <strong>one item</strong> with <kbd>Ctrl</kbd>+<kbd>D</kbd>; Exalt Eye is doing that job across the <strong>whole stash and inventory, or an entire reward window</strong>, in one press. Continuously recording the game to feel instant would break their TOS, so Exalt Eye won&rsquo;t do it.</li>
+          <li><strong>Tested on 3440×1440 ultrawide.</strong> Other resolutions and UI scales are untested — labels may land in the wrong place. A screenshot of it happening is exactly what the alpha needs.</li>
+          <li><strong>Rare gear shows floor price only</strong> in scans, since a rare&rsquo;s value is in its rolls. Hover it and press <kbd>Ctrl</kbd>+<kbd>E</kbd> for a real, roll-aware value.</li>
+          <li><strong>Prices refresh about hourly</strong> — that&rsquo;s how often poe.ninja updates upstream, so labels are estimates, not live quotes.</li>
+          <li><strong>Python is required for now.</strong> A single-file download with nothing to install is on the roadmap once the alpha settles.</li>
+        </ul>
+        <p>Hit something not on this list? <a href="mailto:exalteye@muse.ai?subject=Exalt%20Eye%20%E2%80%94%20bug%20report%20%2F%20feedback">Email a bug report</a> with a screenshot and your resolution.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<hr class="rule">
+
+<section id="alpha">
+  <div class="wrap">
+    <div class="alpha-box">
+      <h2>Alpha testers wanted</h2>
+      <p class="lede">Exalt Eye is <strong>still in alpha</strong>. It was built and tuned on a <strong>3440×1440 ultrawide</strong> setup, and it needs real players on other screens to shake out the bugs. If you try it, your reports genuinely shape what it becomes.</p>
+
+      <div class="alpha-grid">
+        <div>
+          <h3>What we need most</h3>
+          <ul>
+            <li><strong>Other resolutions &amp; UI scales</strong> — especially 1920×1080 and 2560×1440. Do labels land on the right items?</li>
+            <li><strong>Bug reports with screenshots</strong> — wrong prices, missed items, misaligned labels, crashes.</li>
+            <li><strong>Reviews</strong> — what feels fast, what feels clunky, what confused you on first run.</li>
+            <li><strong>Feature ideas</strong> — what would make you keep it open every session?</li>
+          </ul>
+        </div>
+        <div>
+          <h3>How to report a bug</h3>
+          <ul>
+            <li>Take a <strong>screenshot</strong> showing the problem.</li>
+            <li>Note your <strong>resolution and UI scale</strong>.</li>
+            <li>Say <strong>which key you pressed</strong> and what you expected vs. what happened.</li>
+            <li>Email it to <a href="mailto:exalteye@muse.ai?subject=Exalt%20Eye%20%E2%80%94%20bug%20report%20%2F%20feedback&amp;body=Screenshot%3A%20please%20attach%20one%20showing%20the%20bug%0AResolution%20%26%20UI%20scale%3A%20%0AKey%20pressed%3A%20%0AWhat%20happened%20%2F%20what%20I%20expected%3A%20%0AReview%20or%20idea%3A%20"><strong>exalteye@muse.ai</strong></a> — attach the screenshot. Every report gets read.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="alpha-cta">
+        <a class="btn btn-download" href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">Download for Windows — Alpha v0.1</a>
+        <a class="btn btn-download" href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">Download for Linux — Alpha v0.1</a>
+        <a class="btn btn-ghost" href="mailto:exalteye@muse.ai?subject=Exalt%20Eye%20%E2%80%94%20bug%20report%20%2F%20feedback&amp;body=Screenshot%3A%20please%20attach%20one%20showing%20the%20bug%0AResolution%20%26%20UI%20scale%3A%20%0AKey%20pressed%3A%20%0AWhat%20happened%20%2F%20what%20I%20expected%3A%20%0AReview%20or%20idea%3A%20">Email a bug report</a>
+        <a class="btn btn-ghost" href="https://discord.gg/ZeUa2gASB" target="_blank" rel="noopener">Join the Discord</a>
+        <a class="btn btn-ghost" href="https://github.com/exalteye-poe2/exalt-eye" target="_blank" rel="noopener">View on GitHub</a>
+        <p class="dl-note"><strong>Windows</strong> &amp; <strong>Linux alpha</strong> builds · Alpha v0.1 · Python required for now (<a href="#install">install steps</a>) · hosted on <a href="https://github.com/exalteye-poe2/exalt-eye/releases" target="_blank" rel="noopener">GitHub Releases</a></p>
+        <p class="support-line">Support &amp; feedback: <a href="mailto:exalteye@muse.ai">exalteye@muse.ai</a> or join the <a href="https://discord.gg/ZeUa2gASB" target="_blank" rel="noopener">Exalt Eye Discord</a> — send bug screenshots, your resolution and UI scale, what happened, plus reviews and ideas.</p>
+        <div class="l-note">
+          <img class="l-avatar" src="assets/l-avatar.webp" alt="L — chibi-style character with spiky black hair crouched on a chair" width="76" height="76" loading="lazy">
+          <div>
+            <p class="l-caption"><strong>L</strong> — the AI assistant triaging your reports <span>(yes, named after <em>that</em> L, from Death Note)</span></p>
+            <p class="solo-note"><strong>Exalt Eye is built by one solo developer.</strong> That&rsquo;s why support mail goes to L first, to filter and prioritize incoming reports — so the developer&rsquo;s time goes to fixing bugs, not sorting email. Every report is read, and critical bugs surface first.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<hr class="rule">
+
+<section id="faq">
+  <div class="wrap">
+    <div class="section-head">
+      <h2>Questions</h2>
+      <div class="ornament" aria-hidden="true">◆</div>
+    </div>
+
+    <div class="faq">
+      <details open>
+        <summary>Will I get banned? Is this allowed?</summary>
+        <div class="answer">
+          <p>Exalt Eye is built to follow Grinding Gear Games&rsquo; published third-party policy. Under that policy, tools may only read your screen or clipboard <strong>once per manual key press</strong> — <strong>continuously recording or reading the game screen to price items on hover goes against GGG&rsquo;s third-party policy/TOS</strong>, so Exalt Eye refuses to do it. It also never reads game memory and never automates input.</p>
+          <p>No tool can promise zero risk, and you use it at your own discretion — but staying inside GGG&rsquo;s rules is a design requirement, not an afterthought.</p>
+        </div>
+      </details>
+      <details>
+        <summary>How accurate and fresh are the prices?</summary>
+        <div class="answer">
+          <p>Prices come from <strong>poe.ninja</strong>, whose Path of Exile 2 data refreshes roughly <strong>hourly</strong> upstream — polling faster can&rsquo;t beat that. Exalt Eye caches for at most 5 minutes, shows the age of its prices in its panels, and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> forces a refresh.</p>
+          <p>Treat labels as <strong>estimates</strong> for spotting value fast. For a truly live price on one item, <kbd>Ctrl</kbd>+<kbd>E</kbd> checks current trade listings in real time.</p>
+        </div>
+      </details>
+      <details>
+        <summary>Why don&rsquo;t rare items get a label in scans?</summary>
+        <div class="answer">
+          <p>A rare&rsquo;s value lives in its rolls, not its icon — so scans deliberately don&rsquo;t guess. <strong>Uniques</strong> are labeled at their floor price, and for rares, hover the item and press <kbd>Ctrl</kbd>+<kbd>E</kbd> for a roll-aware price check against live trade listings.</p>
+        </div>
+      </details>
+      <details>
+        <summary>Why isn&rsquo;t it instant like hover tools?</summary>
+        <div class="answer">
+          <p>Hover tools feel instant because they&rsquo;re <strong>continuously recording and reading your game screen</strong>, ready before you ask. That goes against <strong>GGG&rsquo;s third-party policy/TOS</strong>: tools may only read the screen or clipboard <strong>once per manual key press</strong>. Exalt Eye refuses continuous recording for that reason — it reads only when you press a key, with no memory reading and no automation.</p>
+          <p>It&rsquo;s the same basic bargain as <strong>Exiled Exchange 2 (EE2)</strong>: <kbd>Ctrl</kbd>+<kbd>D</kbd> price-checks <strong>one item</strong> and still takes a moment. Exalt Eye does that kind of check for <strong>everything in your stash, inventory, or reward window at once</strong>, so the scan naturally takes longer. The tradeoff is honest: a scan takes a moment — about a second for stash + inventory — while it recognizes your items. In exchange, your account stays on the safe side of GGG&rsquo;s rules. Making scans faster is an active alpha priority, but Exalt Eye won&rsquo;t switch to continuous recording to get there — that would break GGG&rsquo;s rules and put your account at risk.</p>
+        </div>
+      </details>
+      <details>
+        <summary>What resolutions does it support?</summary>
+        <div class="answer">
+          <p>It&rsquo;s built and tested on <strong>3440×1440 ultrawide</strong>. Other resolutions and UI scales are the alpha&rsquo;s biggest unknown — which is why testers on 1080p and 1440p are especially wanted. If labels land in the wrong place on your screen, a screenshot of it is gold.</p>
+        </div>
+      </details>
+      <details>
+        <summary>Can I change the keybinds?</summary>
+        <div class="answer">
+          <p>Yes — press <kbd>F3</kbd> to open the keybind editor, click an action, and press your preferred combo. Changes apply immediately and you&rsquo;ll be warned about conflicts, including with other popular overlays&rsquo; default keys.</p>
+        </div>
+      </details>
+      <details>
+        <summary>Does it run on Linux? What about Heroic Launcher?</summary>
+        <div class="answer">
+          <p>Yes — there&rsquo;s now a <strong>Linux alpha</strong>: grab <code>exalt-eye-linux-v0.1-alpha.zip</code> from the <a href="https://github.com/exalteye-poe2/exalt-eye/releases/tag/v0.1-alpha" target="_blank" rel="noopener">GitHub release page</a> (the <code>exalt-eye-windows-…</code> zip is the Windows build — don&rsquo;t mix them).</p>
+          <p>The overlay runs <strong>natively on Linux, next to the game</strong> — so PoE2 through <strong>Heroic</strong>, Steam/Proton, Lutris or Wine is fine; just don&rsquo;t run the overlay itself inside Wine. It uses <strong>Tesseract</strong> for OCR and needs an <strong>X11 session</strong> for global hotkeys, screenshots and click-through labels — native Wayland blocks those by design (some setups work via XWayland or compositor screenshot tools, and tester reports are very welcome). Keep the game in Borderless / Windowed Fullscreen on your primary monitor at 100% scaling for the alpha. Full install steps (<code>./install.sh</code>, then <code>./run.sh</code>) are in the README inside the Linux zip.</p>
+        </div>
+      </details>
+      <details>
+        <summary>What do I need to run it?</summary>
+        <div class="answer">
+          <p><strong>Windows</strong> (main build) or <strong>Linux</strong> (alpha, X11 session recommended — Heroic/Proton/Wine for the game is fine), and for now <strong>Python</strong> on both. The <a href="#install">install steps above</a> and the README in your OS zip walk through it in about five minutes. A single-file download with no Python needed is on the roadmap once the alpha settles.</p>
+        </div>
+      </details>
+      <details>
+        <summary>I found a bug / I have an idea. Where does it go?</summary>
+        <div class="answer">
+          <p>Email <a href="mailto:exalteye@muse.ai?subject=Exalt%20Eye%20%E2%80%94%20bug%20report%20%2F%20feedback&amp;body=Screenshot%3A%20please%20attach%20one%20showing%20the%20bug%0AResolution%20%26%20UI%20scale%3A%20%0AKey%20pressed%3A%20%0AWhat%20happened%20%2F%20what%20I%20expected%3A%20%0AReview%20or%20idea%3A%20"><strong>exalteye@muse.ai</strong></a>, ideally with a <strong>screenshot</strong> attached, your <strong>resolution and UI scale</strong>, and <strong>which key you pressed</strong>. Reviews and feature ideas are just as welcome as bug reports — this is the stage where they change the tool the most.</p>
+        </div>
+      </details>
+    </div>
+  </div>
+</section>
+
+<hr class="rule">
+
+<footer>
+  <div class="wrap">
+    <div class="foot-name">Exalt Eye</div>
+    <p class="support-line">Source code &amp; releases: <a href="https://github.com/exalteye-poe2/exalt-eye" target="_blank" rel="noopener">github.com/exalteye-poe2/exalt-eye</a></p>
+    <p class="support-line">Support &amp; feedback: <a href="mailto:exalteye@muse.ai?subject=Exalt%20Eye%20%E2%80%94%20bug%20report%20%2F%20feedback&amp;body=Screenshot%3A%20please%20attach%20one%20showing%20the%20bug%0AResolution%20%26%20UI%20scale%3A%20%0AKey%20pressed%3A%20%0AWhat%20happened%20%2F%20what%20I%20expected%3A%20%0AReview%20or%20idea%3A%20">exalteye@muse.ai</a> — send bug screenshots, your resolution, what happened, reviews and ideas. Community: <a href="https://discord.gg/ZeUa2gASB" target="_blank" rel="noopener">discord.gg/ZeUa2gASB</a></p>
+    <p class="solo-note">Built by a solo developer — L, an AI assistant, filters and prioritizes support mail so fixes come faster. Every report is read; critical bugs surface first.</p>
+    <p>A fan-made tool, currently in alpha. Prices are estimates sourced from poe.ninja and the official trade API.</p>
+    <p>Exalt Eye is not affiliated with or endorsed by Grinding Gear Games. Path of Exile 2 and all related artwork are trademarks and property of Grinding Gear Games. Screenshots show the game with the overlay active.</p>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-label="Enlarged screenshot">
+  <img id="lightbox-img" alt="">
+</div>
+
+<script>
+(function(){
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    document.querySelectorAll('video[autoplay]').forEach(function(v){
+      v.removeAttribute('autoplay'); v.pause(); v.setAttribute('controls','');
+    });
+  }
+  var box = document.getElementById('lightbox');
+  var img = document.getElementById('lightbox-img');
+  document.querySelectorAll('[data-zoom]').forEach(function(frame){
+    frame.addEventListener('click', function(){
+      var el = frame.querySelector('img');
+      img.src = el.src;
+      img.alt = el.alt;
+      box.classList.add('open');
+    });
+  });
+  function close(){ box.classList.remove('open'); img.removeAttribute('src'); }
+  box.addEventListener('click', close);
+  document.addEventListener('keydown', function(e){ if(e.key === 'Escape') close(); });
+})();
+</script>
+</body>
+</html>
