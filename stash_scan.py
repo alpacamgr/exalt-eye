@@ -4445,14 +4445,15 @@ def detect_inventory_slots(img) -> list[tuple[int, int, int, int]]:
     frac = inside / ((pitch - 2 * inset) ** 2 * 60)
     dx, dy, line_score = _inventory_origin_offset(
         img, x0, y0, pitch, scale)
-    # Panel presence: navy cells OR confident grid lines. Sparse
-    # inventories (10 dark stacks, image-6ff3cd49) measure navy
-    # frac 0.015-0.022 and fell to generic detection, which
-    # missed the scrap/tablet row; grid lines score 32-35 there.
-    if frac < 0.03 and line_score <= 20.0:
-        return []  # inventory panel not open
+    # Panel presence: confident grid lines ONLY. Navy frac alone
+    # false-positives on dark-blue world scenery (video c7b7
+    # 2026-12-20: Runeshape book in a navy map, inventory closed,
+    # frac 0.62, line_score ~4 -> false "Inventory: 7.78 div"
+    # pill and the printed Fenumus rows never priced). Real
+    # panels score 29-37 (sparse image-6ff3cd49: 32-35); world
+    # scenery ~4. frac kept for diagnostics/future tuning.
     if line_score <= 20.0:
-        dx = dy = 0  # unconfident alignment: trust the anchor
+        return []  # inventory panel not open
     if dx or dy:
         print(f"[stash] inventory grid aligned offset ({dx},{dy})")
     return [(int(x0 + dx + c * pitch), int(y0 + dy + r * pitch),

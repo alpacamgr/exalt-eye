@@ -775,13 +775,13 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
         right = m["rect"][0] + m["rect"][2]
         if cluster and right - cluster_max > 160:
             for c in cluster:
-                anchors[id(c)] = min(cluster_max + 36, img_width * 0.222, limit)
+                anchors[id(c)] = min(cluster_max + 104, limit)  # pill right edge clear of text (94050 overlap)
             cluster, cluster_max = [], None
         cluster.append(m)
         cluster_max = right if cluster_max is None else max(cluster_max,
                                                             right)
     for c in cluster:
-        anchors[id(c)] = min(cluster_max + 36, img_width * 0.222, limit)
+        anchors[id(c)] = min(cluster_max + 104, limit)  # pill right edge clear of text (94050 overlap)
     for m in printed:
         x, y, w, h = m["rect"]
         ocr_names.add(m["name"])
@@ -808,6 +808,29 @@ def ctrlf_label_slots(matches, icon_slots, img_width):
 class _SkipIconPass(Exception):
     pass
 
+
+def inventory_slots_aligned(slots, img_width, img_height):
+    """Count generic inventory-region slots that snap to the fixed
+    12x5 inventory grid (anchor x = w-21s-12*70.5s, y = 786s,
+    pitch 70.5s, s = h/1440; within 12s px). World scenery in the
+    inventory region yields dozens of navy-component "slots"
+    scattered off-grid (video c7b7: 62 slots, 4 aligned) and must
+    not classify as inventory-only; a real panel's generic slots
+    sit on the grid. Pure — unit tested."""
+    if not slots or not img_width or not img_height:
+        return 0
+    s = img_height / 1440.0
+    pitch = 70.5 * s
+    x0 = img_width - 21 * s - 12 * pitch
+    y0 = 786 * s
+    tol = 12 * s
+    n = 0
+    for r in slots:
+        dx = (r[0] - x0) % pitch
+        dy = (r[1] - y0) % pitch
+        if min(dx, pitch - dx) <= tol and min(dy, pitch - dy) <= tol:
+            n += 1
+    return n
 
 def classify_smart_scan(stash_slots, inventory_present, img_width,
                         inventory_slots=0):
@@ -1698,11 +1721,20 @@ class Overlay:
                 inv_slots = f_invslots.result()
                 _printed_spec = f_printed.result()
             _t_probe = time.monotonic() - _t0 - _t_capture
+            aligned_inv = inventory_slots_aligned(
+                inv_slots, img.width, img.height)
+            # Generic slots only count as inventory evidence when
+            # most of them sit on the fixed grid (world scenery
+            # scatters dozens off-grid, video c7b7).
+            inv_evidence = aligned_inv if (
+                aligned_inv >= 3
+                and aligned_inv * 2 >= len(inv_slots)) else 0
             mode = classify_smart_scan(stash_slots, inventory,
                                        img.width,
-                                       inventory_slots=len(inv_slots))
+                                       inventory_slots=inv_evidence)
             print(f"[smart] mode={mode} stash_slots={len(stash_slots)} "
-                  f"inventory={inventory} inv_slots={len(inv_slots)}")
+                  f"inventory={inventory} inv_slots={len(inv_slots)} "
+                  f"inv_aligned={aligned_inv}")
             # Printed-panel probe BEFORE any stash draw (video82):
             # Runeshape scenery slots classify "stash" (dense left
             # grid, inventory closed), stash drew a false 1-label
@@ -1711,7 +1743,14 @@ class Overlay:
             # stash signature is suspicious: OCR the left panel
             # first; >=3 printed rows = reward, stash never runs.
             printed_matches = None
-            if not inventory and _printed_spec:
+            # Printed rows win over a (possibly false) inventory
+            # probe when no stash grid is present: video c7b7
+            # Runeshape Fenumus rows were discarded because navy
+            # world scenery faked the inventory panel. A real
+            # stash (>=6 left slots) keeps the stash pass, whose
+            # own printed-name handling covers the Unique tab.
+            if _printed_spec and (not inventory
+                    or len(stash_slots) < 6):
                 printed_matches = _printed_spec
                 if should_skip_reward_icon(printed_matches, img.width):
                     print(f"[smart] printed panel detected before "
@@ -1817,7 +1856,7 @@ class Overlay:
             return match_lines(lines, self._name_index[1])
         with ThreadPoolExecutor(max_workers=2) as pool:
             futs = {pool.submit(_variant, v): v
-                    for v in ("threshold", "gray")}
+                    for v in ("threshold", "gray", "raw")}
             for fut, variant in futs.items():
                 try:
                     matches = merge_ocr_matches(matches, fut.result())
@@ -1862,9 +1901,25 @@ class Overlay:
                 _ot0 = time.monotonic()
                 if ocr_matches is not None:
                     ocr_state["matches"] = ocr_matches
-                    ocr_state["seconds"] = 0.0
                     if should_skip_reward_icon(ocr_matches, img.width):
                         ocr_hits.set()
+                    # Probe variants can drop a row the full-screen
+                    # pass reads (Greater/Lesser Jeweller's Orb,
+                    # images 94050/07f12): merge full-screen OCR
+                    # too instead of trusting the probe alone.
+                    # Icon pass is skipped for printed panels, so
+                    # this costs no extra wall time there.
+                    try:
+                        full = match_lines(
+                            ocr_image_line_boxes(img),
+                            self._name_index[1]
+                            if self._name_index else
+                            build_name_index(ninja.categories))
+                        ocr_state["matches"] = merge_ocr_matches(
+                            ocr_state["matches"], full)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[ocr] full-screen merge failed: {e!r}")
+                    ocr_state["seconds"] = time.monotonic() - _ot0
                     return
                 try:
                     ocr_lines = ocr_image_line_boxes(img)
