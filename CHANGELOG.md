@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Second-monitor + 1920x1080 support: capture/labels follow the game monitor, 1080p stack counts, scaled pills, Ritual/Essence/Runeshape placement, header/lock icons unpriced, faster reward scan, pills clamped on-screen (Windows + Linux parity)
 - Windows/Linux parity: one smart Ctrl+F everywhere (stash / reward / printed / inventory), Alt+F removed entirely
 - Hotkeys detailed everywhere: Ctrl+E, F4, F6-F11, F3
 
