@@ -67,9 +67,14 @@ def _http_json(url: str, body: dict | None = None, cookie: str = "",
         if e.code == 429:
             retry = float(e.headers.get("Retry-After", "60") or 60)
             raise RateLimited(retry) from e
-        raise TradeUnavailable(f"HTTP {e.code} from {urllib.parse.urlparse(url).netloc}") from e
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError,
-            http.client.HTTPException) as e:
+        text = f"HTTP {e.code} from {urllib.parse.urlparse(url).netloc}"
+        try:
+            message = json.loads(e.read().decode("utf-8"))["error"]["message"]
+            text += f": {str(message)[:200]}"
+        except Exception:  # noqa: BLE001 - the body is only extra detail
+            pass
+        raise TradeUnavailable(text) from e
+    except (OSError, json.JSONDecodeError, http.client.HTTPException) as e:
         raise TradeUnavailable(str(e)) from e
 
 
@@ -408,11 +413,33 @@ class TradeResult:
     total: int
     listings: list[Listing]
     search_url: str
+    mods_total: int = 0
+    mods_used: int = 0
 
     @property
     def median_divine(self) -> float | None:
-        vals = [l.divine_value for l in self.listings if l.divine_value]
-        return median(vals) if vals else None
+        # The site sorts by price, so the middle holds even when other
+        # listings use a currency without a known rate.
+        n = len(self.listings)
+        middle = [l.divine_value for l in self.listings[(n - 1) // 2:n // 2 + 1]]
+        return median(middle) if middle and all(middle) else None
+
+
+_LOCAL_WEAPONS = {
+    "Bows", "Crossbows", "Claws", "Daggers", "Flails", "Spears", "Wands",
+    "Sceptres", "Staves", "Quarterstaves", "One Hand Axes", "One Hand Maces",
+    "One Hand Swords", "Two Hand Axes", "Two Hand Maces", "Two Hand Swords",
+    "Talismans"}
+_LOCAL_ARMOUR = {"Body Armours", "Helmets", "Gloves", "Boots", "Shields",
+                 "Bucklers", "Foci"}
+_DEFENCE_RE = re.compile(r"Armour|Evasion|Energy Shield|Block", re.I)
+
+
+def _is_local(mod_text: str, item_class: str) -> bool:
+    # Weapon mods are local where a local stat exists. On armour only
+    # defences are (attack speed on gloves is general).
+    return item_class in _LOCAL_WEAPONS or (
+        item_class in _LOCAL_ARMOUR and bool(_DEFENCE_RE.search(mod_text)))
 
 
 class TradeClient:
@@ -420,26 +447,32 @@ class TradeClient:
         self.league = league
         self.cookie = poesessid.strip()
         self.rates = rates or {}
-        self._stats: list[tuple[re.Pattern, str]] | None = None
+        self._stats: list[tuple[re.Pattern, str, bool]] | None = None
+        self._base_types: list[str] | None = None
+        self._currency_names: dict[str, str] | None = None
+        self.prices: NinjaPrices | None = None
         self._blocked_until = 0.0
 
-    # -- stat text -> stat id mapping (downloaded once, cached on disk) --
-    def _load_stats(self) -> list[tuple[re.Pattern, str]]:
-        if self._stats is not None:
-            return self._stats
+    # -- trade site data files (downloaded once, cached on disk) --
+    def _load_data(self, kind: str) -> dict:
         CACHE_DIR.mkdir(exist_ok=True)
-        cache_file = CACHE_DIR / "trade_stats.json"
-        data = None
+        cache_file = CACHE_DIR / f"trade_{kind}.json"
         if cache_file.exists() and time.time() - cache_file.stat().st_mtime < 7 * 86400:
             try:
-                data = json.loads(cache_file.read_text(encoding="utf-8"))
+                return json.loads(cache_file.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
-                data = None
-        if data is None:
-            data, _ = _http_json("https://www.pathofexile.com/api/trade2/data/stats",
-                                 cookie=self.cookie)
-            cache_file.write_text(json.dumps(data), encoding="utf-8")
-        patterns: list[tuple[re.Pattern, str]] = []
+                pass
+        data, _ = _http_json(f"https://www.pathofexile.com/api/trade2/data/{kind}",
+                             cookie=self.cookie)
+        cache_file.write_text(json.dumps(data), encoding="utf-8")
+        return data
+
+    # -- stat text -> stat id mapping --
+    def _load_stats(self) -> list[tuple[re.Pattern, str, bool]]:
+        if self._stats is not None:
+            return self._stats
+        data = self._load_data("stats")
+        patterns: list[tuple[re.Pattern, str, bool]] = []
         groups = sorted(data.get("result", []),
                         key=lambda g: 0 if g.get("id") == "explicit" else 1)
         for group in groups:
@@ -449,27 +482,56 @@ class TradeClient:
                 text = entry.get("text", "")
                 if not text or "#" not in text:
                     continue
+                local = text.endswith(" (Local)")
+                text = text.removesuffix(" (Local)")
                 # "+#% to Fire Resistance" -> regex capturing the number(s)
                 regex = re.escape(text).replace(r"\#", r"(-?\d+(?:\.\d+)?)")
                 regex = r"\+?" + regex  # item text: "+35% to Fire Resistance"
-                patterns.append((re.compile(f"^{regex}$", re.I), entry["id"]))
+                patterns.append((re.compile(f"^{regex}$", re.I), entry["id"],
+                                 local))
         self._stats = patterns
         return patterns
 
-    def match_mod(self, mod_text: str) -> tuple[str, float] | None:
+    def match_mod(self, mod_text: str,
+                  item_class: str = "") -> tuple[str, float] | None:
         """Return (stat_id, value) for a mod line, value = mean of its numbers."""
-        for pattern, stat_id in self._load_stats():
+        want_local = _is_local(mod_text, item_class)
+        other = None
+        for pattern, stat_id, local in self._load_stats():
             m = pattern.match(mod_text.strip())
             if m:
+                # Never trade an explicit stat for an implicit or rune one.
+                if other and stat_id.split(".")[0] != other[0].split(".")[0]:
+                    break
                 nums = [float(g) for g in m.groups()]
-                return stat_id, sum(nums) / len(nums)
-        return None
+                hit = stat_id, sum(nums) / len(nums)
+                if local == want_local:
+                    return hit
+                other = other or hit
+        return other
+
+    # -- known base types --
+    def _load_base_types(self) -> list[str]:
+        if self._base_types is not None:
+            return self._base_types
+        data = self._load_data("items")
+        types = {entry["type"] for group in data.get("result", [])
+                 for entry in group.get("entries", []) if entry.get("type")}
+        self._base_types = sorted(types, key=len, reverse=True)
+        return self._base_types
+
+    def resolve_base(self, name: str) -> str:
+        """Longest known base type in name (magic names include affixes)."""
+        for base in self._load_base_types():
+            if re.search(rf"(?<!\S){re.escape(base)}(?!\S)", name):
+                return base
+        raise TradeUnavailable(f"no known base type in {name!r}")
 
     def build_query(self, item, roll_fraction: float = 0.85,
                     max_filters: int = 8) -> dict:
         filters = []
         for mod in item.explicit_mods:
-            hit = self.match_mod(mod)
+            hit = self.match_mod(mod, item.item_class)
             if not hit:
                 continue
             stat_id, value = hit
@@ -482,15 +544,19 @@ class TradeClient:
             if len(filters) >= max_filters:
                 break
         query: dict = {
-            "status": {"option": "online"},
+            "status": {"option": "securable"},  # instant buyout
             "stats": [{"type": "and", "filters": filters}],
+            "filters": {"type_filters": {"filters": {"rarity": {
+                "option": "unique" if item.rarity == "Unique"
+                else "nonunique"}}}},
         }
-        if item.rarity == "Unique" and item.name:
+        # An unidentified unique only shows its base type.
+        if item.rarity == "Unique" and item.name and item.name != item.base_type:
             query["name"] = item.name
         elif item.base_type:
-            query["type"] = item.base_type
+            query["type"] = self.resolve_base(item.base_type)
         if item.corrupted:
-            query.setdefault("filters", {})["misc_filters"] = {
+            query["filters"]["misc_filters"] = {
                 "filters": {"corrupted": {"option": "true"}}}
         return query
 
@@ -499,7 +565,28 @@ class TradeClient:
         if cur in ("divine", "div"):
             return amount
         rate = self.rates.get(cur)
-        return amount / rate if rate else None
+        if rate:
+            return amount / rate
+        if self.prices is None:
+            return None
+        if self._currency_names is None:
+            try:
+                self._currency_names = {
+                    entry["id"]: entry["text"]
+                    for group in self._load_data("static").get("result", [])
+                    for entry in group.get("entries", [])
+                    if entry.get("id") and entry.get("text")}
+            except (TradeUnavailable, RateLimited):
+                self._currency_names = {}
+        value = self.prices.lookup(self._currency_names.get(cur, ""))
+        return amount * value if value else None
+
+    def _request(self, url: str, **kwargs) -> dict:
+        try:
+            return _http_json(url, cookie=self.cookie, **kwargs)[0]
+        except RateLimited as e:
+            self._blocked_until = time.time() + e.retry_after
+            raise
 
     def search(self, item, roll_fraction: float = 0.85) -> TradeResult:
         if time.time() < self._blocked_until:
@@ -507,22 +594,15 @@ class TradeClient:
         league_q = urllib.parse.quote(self.league)
         search_url = f"https://www.pathofexile.com/api/trade2/search/poe2/{league_q}"
         query = self.build_query(item, roll_fraction)
-        try:
-            data, _ = _http_json(search_url,
-                                 body={"query": query, "sort": {"price": "asc"}},
-                                 cookie=self.cookie, timeout=60)
-        except RateLimited as e:
-            self._blocked_until = time.time() + e.retry_after
-            raise
+        body = {"query": query, "sort": {"price": "asc"}}
+        data = self._request(search_url, body=body, timeout=60)
         result_ids = data.get("result", [])
         total = data.get("total", len(result_ids))
         # Too strict? Retry once with half the stat filters.
         filters = query["stats"][0]["filters"]
         if total == 0 and len(filters) > 2:
             query["stats"][0]["filters"] = filters[: max(2, len(filters) // 2)]
-            data, _ = _http_json(search_url,
-                                 body={"query": query, "sort": {"price": "asc"}},
-                                 cookie=self.cookie, timeout=60)
+            data = self._request(search_url, body=body, timeout=60)
             result_ids = data.get("result", [])
             total = data.get("total", len(result_ids))
         query_id = data.get("id", "")
@@ -531,7 +611,7 @@ class TradeClient:
             ids = ",".join(result_ids[:10])
             fetch_url = (f"https://www.pathofexile.com/api/trade2/fetch/{ids}"
                          f"?query={urllib.parse.quote(query_id)}&realm=poe2")
-            fdata, _ = _http_json(fetch_url, cookie=self.cookie)
+            fdata = self._request(fetch_url)
             for entry in fdata.get("result", []):
                 if not entry:
                     continue
@@ -547,7 +627,9 @@ class TradeClient:
         web_url = (f"https://www.pathofexile.com/trade2/search/poe2/"
                    f"{league_q}/{query_id}")
         return TradeResult(query_id=query_id, total=total,
-                           listings=listings, search_url=web_url)
+                           listings=listings, search_url=web_url,
+                           mods_total=len(filters),
+                           mods_used=len(query["stats"][0]["filters"]))
 
 
 def format_price(divine: float | None, rates: dict) -> str:

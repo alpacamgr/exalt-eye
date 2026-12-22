@@ -45,7 +45,7 @@ _PROPERTY_PREFIXES = (
 )
 
 _FLAG_LINES = {"corrupted", "mirrored", "unidentified", "fractured item",
-               "synthesised item", "split"}
+               "synthesised item", "split", "twice corrupted", "sanctified"}
 
 
 @dataclass
@@ -64,6 +64,7 @@ class ParsedItem:
     implicit_mods: list[str] = field(default_factory=list)
     explicit_mods: list[str] = field(default_factory=list)
     enchant_mods: list[str] = field(default_factory=list)
+    rune_mods: list[str] = field(default_factory=list)
 
     @property
     def display_name(self) -> str:
@@ -80,7 +81,7 @@ class ParsedItem:
 
 def _clean_mod(line: str) -> str:
     """Strip trailing annotations like ' (implicit)', ' (fractured)', ranges."""
-    line = re.sub(r"\s*\((implicit|enchant|fractured|crafted|desecrated|rune)\)\s*$",
+    line = re.sub(r"\s*\((implicit|enchant|fractured|crafted|desecrated|(?:added )?rune)\)\s*$",
                   "", line, flags=re.I)
     # Advanced mod descriptions add roll ranges in parentheses: "+35(30-40)% ..."
     line = re.sub(r"(\d)\(\d+(?:\.\d+)?-\d+(?:\.\d+)?\)", r"\1", line)
@@ -117,13 +118,11 @@ def parse_item(text: str) -> ParsedItem | None:
 
     # --- Remaining sections ---
     # Heuristic: the section containing "Item Level:" splits properties (above)
-    # from mods (below). Implicits are the first mod section when the item has
-    # more than one mod section; enchants are tagged '(enchant)'.
-    mod_sections: list[list[str]] = []
+    # from mods (below).
+    mod_lines: list[str] = []
     seen_item_level = False
     for section in sections[1:]:
         lines = [ln.strip() for ln in section.splitlines() if ln.strip()]
-        section_mods: list[str] = []
         for ln in lines:
             low = ln.lower()
             if low.startswith("item level:"):
@@ -139,7 +138,7 @@ def parse_item(text: str) -> ParsedItem | None:
                 m = re.search(r"(\d+)\s*/", ln)
                 item.stack_size = int(m.group(1)) if m else None
             elif low in _FLAG_LINES:
-                if low == "corrupted":
+                if low in ("corrupted", "twice corrupted"):
                     item.corrupted = True
                 if low == "unidentified":
                     item.unidentified = True
@@ -148,29 +147,22 @@ def parse_item(text: str) -> ParsedItem | None:
             elif low.startswith(("flavour text", '"')) or ln.startswith('"'):
                 continue  # flavour text
             elif seen_item_level or item.rarity in ("Currency", "Gem"):
-                section_mods.append(ln)
+                mod_lines.append(ln)
             # Lines before Item Level that aren't properties are usually
             # weapon/armour stats already filtered above; ignore the rest.
-        if section_mods:
-            mod_sections.append(section_mods)
 
-    # Split mod sections into implicit / explicit. Enchant-tagged lines are
-    # pulled out wherever they appear.
-    cleaned_sections: list[list[str]] = []
-    for section in mod_sections:
-        cleaned = []
-        for ln in section:
-            if ln.lower().endswith("(enchant)"):
-                item.enchant_mods.append(_clean_mod(ln))
-            else:
-                cleaned.append(_clean_mod(ln))
-        if cleaned:
-            cleaned_sections.append(cleaned)
-    if len(cleaned_sections) >= 2:
-        item.implicit_mods = cleaned_sections[0]
-        for s in cleaned_sections[1:]:
-            item.explicit_mods.extend(s)
-    elif cleaned_sections:
-        item.explicit_mods = cleaned_sections[0]
+    # The game tags every non-explicit mod at the end of its line. Position
+    # says nothing: jewels end with a help text section, for example.
+    for ln in mod_lines:
+        low = ln.lower()
+        if low.endswith("(enchant)"):
+            target = item.enchant_mods
+        elif low.endswith("(implicit)"):
+            target = item.implicit_mods
+        elif low.endswith(("(rune)", "(added rune)")):
+            target = item.rune_mods
+        else:
+            target = item.explicit_mods
+        target.append(_clean_mod(ln))
 
     return item

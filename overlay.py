@@ -1058,6 +1058,14 @@ def classify_smart_scan(stash_slots, inventory_present, img_width,
     return "reward"
 
 
+def clipboard_sequence():
+    """Windows' clipboard change counter, or None where unavailable."""
+    try:
+        return ctypes.windll.user32.GetClipboardSequenceNumber() or None
+    except AttributeError:
+        return None
+
+
 def _set_dpi_awareness():
     """Per-monitor DPI awareness BEFORE any Tk window exists.
 
@@ -1790,34 +1798,57 @@ class Overlay:
             webbrowser.open(self.last_trade_url)
 
     # ---------------------------------------------------------- price check
+    def _copy_hovered_item(self) -> str:
+        """Text the game just copied, or "" if it copied nothing."""
+        before = clipboard_sequence()
+        # One user-triggered keystroke: the game's own copy-item shortcut.
+        keyboard.send("ctrl+c")
+        if before is None:
+            time.sleep(0.15)  # let the game fill the clipboard
+        else:
+            # Unchanged = nothing copied; don't price old clipboard text.
+            deadline = time.monotonic() + 0.5
+            while clipboard_sequence() == before:
+                if time.monotonic() >= deadline:
+                    return ""
+                time.sleep(0.01)
+            time.sleep(0.05)  # let the game finish writing
+        try:
+            return self.root.clipboard_get()
+        except tk.TclError:
+            return ""
+
     def price_check(self):
         if self._busy:
             return
-        self._busy = True
-        try:
-            # One user-triggered keystroke: the game's own copy-item shortcut.
-            keyboard.send("ctrl+c")
-            time.sleep(0.15)  # let the game fill the clipboard
-            text = self.root.clipboard_get()
-        except tk.TclError:
-            text = ""
+        self.last_trade_url = ""
+        text = self._copy_hovered_item()
         item = parse_item(text or "")
         if item is None:
             self.show("No item found",
                       "Hover an item in game, then press the hotkey.\n"
                       "(Clipboard didn't contain PoE2 item text.)")
-            self._busy = False
             return
         self.show(item.display_name, "Checking prices…")
+        self._busy = True
         threading.Thread(target=self._price_worker, args=(item,),
                          daemon=True).start()
 
     def _price_worker(self, item):
+        try:
+            self._check_price(item)
+        except Exception as e:  # noqa: BLE001 - show it, don't hang
+            self.show(item.display_name, f"Price check failed: {e!r}")
+        finally:
+            self._busy = False
+
+    def _check_price(self, item):
         lines: list[str] = []
         best_divine: float | None = None
         try:
             ninja = self.ninja.prices()
             self.trade.rates = ninja.rates
+            self.trade.prices = ninja
         except TradeUnavailable as e:
             ninja = None
             lines.append(f"poe.ninja unavailable: {e}")
@@ -1838,6 +1869,9 @@ class Overlay:
                 result = self.trade.search(
                     item, roll_fraction=float(self.cfg.get("roll_fraction", 0.85)))
                 self.last_trade_url = result.search_url
+                if result.mods_used < result.mods_total:
+                    lines.append(f"Nothing matches all {result.mods_total} mods;"
+                                 f" searched the first {result.mods_used} only.")
                 if result.listings:
                     med = result.median_divine
                     if med is not None:
@@ -1845,18 +1879,22 @@ class Overlay:
                         lines.append(f"Trade median (cheapest {len(result.listings)}"
                                      f" of {result.total}): "
                                      f"{format_price(med, self.trade.rates)}")
+                    else:
+                        lines.append(f"Trade: {result.total} listings, no median"
+                                     " (no exchange rate for the currency):")
                     for lst in result.listings[:5]:
                         lines.append(f"  {lst.amount:g} {lst.currency}"
                                      f"   ({lst.seller})" if lst.seller
                                      else f"  {lst.amount:g} {lst.currency}")
                 else:
-                    lines.append("Trade: no online listings matched.")
+                    lines.append("Trade: no instant buyout listings matched.")
             except RateLimited as e:
                 lines.append(f"Trade API rate-limited — retry in {e.retry_after:.0f}s.")
             except TradeUnavailable as e:
                 lines.append(f"Trade API unavailable ({e}).")
-                lines.append("If this persists, add your POESESSID in config.json"
-                             " (see README).")
+                if "HTTP 401" in str(e) or "HTTP 403" in str(e):
+                    lines.append("If this persists, add your POESESSID in config.json"
+                                 " (see README).")
 
         if best_divine is not None:
             self.loot.add(item.display_name, best_divine)
@@ -1867,7 +1905,6 @@ class Overlay:
         lines.append(f"\nLeague: {self.cfg['league']}  •  prices "
                      f"{self.ninja.age_text()}")
         self.show(item.display_name, "\n".join(lines))
-        self._busy = False
 
     # ---------------------------------------------------------- smart scan
     def smart_scan(self):
