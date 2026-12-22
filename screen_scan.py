@@ -13,7 +13,8 @@ stash_scan.scan_reward_window icon-matches the reward grid and the
 overlay draws price labels on the icons (best pick starred).
 
 Pipeline:
-1. PIL.ImageGrab.grab() — one screenshot of the primary monitor.
+1. PIL.ImageGrab.grab(all_screens=True) — one screenshot of
+   the monitor containing the foreground (game) window.
    (Pillow: already the standard imaging lib, and ImageGrab needs no
    extra native tooling on Windows.)
 2. OCR — Windows built-in engine (Windows.Media.Ocr) via the pywinrt
@@ -33,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import re
 import threading
 from difflib import SequenceMatcher
@@ -441,6 +443,30 @@ def consensus_printed_matches(variant_matches, img_width=None):
                         "total": (unit or 0) * count, "rect": rect,
                         "score": v["score"] / max(len(ms), 1),
                         "votes": len(v["variants"])})
+    # Duplicate-row dedupe (video 471a19fa, 2026-12-21): OCR
+    # variants sight the same row at two y offsets (~40px at
+    # 1080p — rune-icon line vs text line), forming two
+    # clusters and twin pills offset between rows. Same
+    # name+count with centres within 1.8 rect-heights is one
+    # row (legit adjacent duplicates sit a full pitch apart,
+    # >=2.2 heights); keep more votes, tie -> lower centre
+    # (the text-line sighting, pills align with the text).
+    deduped = []
+    for m in sorted(winners, key=lambda m: (
+            m["rect"][1] + m["rect"][3] / 2)):
+        cy = m["rect"][1] + m["rect"][3] / 2
+        dup = next((o for o in deduped
+                    if o["name"] == m["name"]
+                    and o["count"] == m["count"]
+                    and abs(cy - (o["rect"][1] + o["rect"][3] / 2))
+                    <= 1.8 * min(o["rect"][3], m["rect"][3])), None)
+        if dup is None:
+            deduped.append(m)
+        elif m["votes"] > dup["votes"] or (
+                m["votes"] == dup["votes"] and cy > (
+                    dup["rect"][1] + dup["rect"][3] / 2)):
+            deduped[deduped.index(dup)] = m
+    winners = deduped
     pitch, right_med = printed_row_geometry(winners)
     if pitch and len(winners) >= 4:
         kept = []
@@ -453,9 +479,10 @@ def consensus_printed_matches(variant_matches, img_width=None):
             nearest = min((abs(cy - (o["rect"][1] + o["rect"][3] / 2))
                            for o in winners if o is not m),
                           default=0)
-            if m["votes"] == 1 and (off > 0.35 * pitch
-                                    or nearest > 2.5 * pitch
-                                    or abs(right - right_med) > 220):
+            if m["votes"] == 1 and (nearest > 2.5 * pitch
+                                    or abs(right - right_med) > 220
+                                    or (off > 0.35 * pitch
+                                        and abs(right - right_med) > 60)):
                 continue  # scenery sighting, not a panel row
             kept.append(m)
         winners = kept
@@ -480,17 +507,32 @@ def missing_printed_row_centers(matches):
     if len(rows) < 3:
         return []
     gaps = [b - a for a, b in zip(rows, rows[1:]) if b - a > 12]
-    if not gaps:
+    if not gaps or min(gaps) < 24:
         return []
-    pitch = min(gaps)
-    if pitch < 24:
-        return []
+    # Mixed-pitch panels (Runeshape image-b77f3998: tall rune
+    # rows pitch ~81 at 1080p, compact rows ~60): dividing a
+    # 162 gap by the MINIMUM pitch put recovery bands at +60/
+    # +120 instead of the dropped Sovereign Alloy row at +81,
+    # so recovery never matched. For each gap, pick the row
+    # count k whose implied pitch best matches another gap.
     out = []
     for a, b in zip(rows, rows[1:]):
-        k = 1
-        while a + k * pitch < b - 0.4 * pitch and len(out) < 4:
-            out.append(a + k * pitch)
-            k += 1
+        gap = b - a
+        others = [g for g in gaps if abs(g - gap) > 1]
+        best = None
+        for k in range(2, 6):
+            implied = gap / k
+            if implied < 24:
+                continue
+            err = min((abs(implied - g) / g for g in others),
+                      default=0.0)
+            if best is None or err < best[0]:
+                best = (err, k)
+        if best is None or best[0] > 0.18:
+            continue
+        for i in range(1, best[1]):
+            if len(out) < 4:
+                out.append(a + gap * i / best[1])
     return out
 
 
@@ -653,23 +695,100 @@ def match_lines(lines: list, name_index: dict,
 # Screenshot + OCR (Windows; imported lazily so matching stays portable)
 # --------------------------------------------------------------------------
 
+# Monitor the last capture came from, in virtual-screen coordinates.
+# Labels are drawn relative to the capture, so the label window must
+# be placed at this origin (second monitor != 0,0).
+CAPTURE_ORIGIN = (0, 0)
+CAPTURE_SIZE = None
+
+
+def capture_origin():
+    """(x, y, w, h) of last capture in virtual-screen coords."""
+    w, h = CAPTURE_SIZE or (0, 0)
+    return (CAPTURE_ORIGIN[0], CAPTURE_ORIGIN[1], w, h)
+
+
+def _env_monitor_bbox():
+    """EXALT_EYE_MONITOR_BBOX="x,y,w,h" override, or None."""
+    raw = os.environ.get("EXALT_EYE_MONITOR_BBOX", "").strip()
+    if not raw:
+        return None
+    try:
+        x, y, w, h = (int(v) for v in raw.split(","))
+    except ValueError:
+        return None
+    return (x, y, x + w, y + h) if w > 0 and h > 0 else None
+
+
+def _foreground_monitor_bbox():
+    """Bbox of monitor containing foreground window (the game).
+
+    Falls back to monitor under cursor, then None (primary)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD),
+                        ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD)]
+
+        def bbox_of(hmon):
+            if not hmon:
+                return None
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(MONITORINFO)
+            if not user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                return None
+            r = info.rcMonitor
+            return (r.left, r.top, r.right, r.bottom)
+
+        hwnd = user32.GetForegroundWindow()
+        if hwnd:
+            # MONITOR_DEFAULTTONEAREST = 2
+            box = bbox_of(user32.MonitorFromWindow(hwnd, 2))
+            if box:
+                return box
+        pt = wintypes.POINT()
+        if user32.GetCursorPos(ctypes.byref(pt)):
+            return bbox_of(user32.MonitorFromPoint(pt, 2))
+    except Exception:  # noqa: BLE001 - non-Windows / API failure
+        pass
+    return None
+
+
 def capture_screen():
-    """One screenshot of the primary monitor (PIL Image, RGB)."""
+    """One screenshot of the monitor the game is on (PIL RGB).
+
+    Foreground-window monitor, so PoE2 on a second 1920x1080
+    monitor captures that monitor, not the primary. Coordinates
+    in the image are capture-relative; capture_origin() gives
+    where to place the label window."""
+    global CAPTURE_ORIGIN, CAPTURE_SIZE
     try:
         from PIL import ImageGrab
     except ImportError as e:
         raise ScanUnavailable(
             "Pillow is not installed (needed for the screenshot).\n"
             "Run:  pip install -r requirements.txt") from e
+    bbox = _env_monitor_bbox() or _foreground_monitor_bbox()
     try:
-        img = ImageGrab.grab()  # primary monitor only
+        img = ImageGrab.grab(bbox=bbox, all_screens=True) \
+            if bbox else ImageGrab.grab()
     except Exception as e:  # noqa: BLE001 - surface any grab failure
         raise ScanUnavailable(f"Screenshot failed: {e}") from e
     if img is None:
         raise ScanUnavailable("Screenshot returned nothing — is the game "
                               "in exclusive fullscreen? Use Windowed "
                               "Fullscreen / Borderless.")
-    return img.convert("RGB")
+    img = img.convert("RGB")
+    CAPTURE_ORIGIN = (bbox[0], bbox[1]) if bbox else (0, 0)
+    CAPTURE_SIZE = img.size
+    print(f"[capture] monitor {img.size[0]}x{img.size[1]} "
+          f"at {CAPTURE_ORIGIN[0]},{CAPTURE_ORIGIN[1]}")
+    return img
 
 
 def _tiles(img) -> list[tuple]:
@@ -1104,7 +1223,7 @@ def ocr_missing_printed_rows(img, matches, name_index, ocr_fn=None):
     gaps = [b - a for a, b in zip(rows, rows[1:]) if b - a > 12]
     pitch = min(gaps) if gaps else (pitch or 54)
     w, h = img.size
-    x0, x1 = int(w * 0.05), int(w * 0.25)
+    x0 = int(w * 0.05); x1 = int(w * (0.32 if w / h < 2.2 else 0.25))
     found = []
     for cy in centers:
         y0 = max(0, int(cy - pitch * 0.55))
@@ -1113,19 +1232,29 @@ def ocr_missing_printed_rows(img, matches, name_index, ocr_fn=None):
         variants = []
         crop, scale = _enhance_ocr_crop(band)
         variants.append((crop, scale))
+        # Text-only band (skip rune-icon column): Sovereign
+        # Alloy row reads in no full-band variant live.
+        _tx = int(h * 0.23)
+        if _tx > x0:
+            _tband = img.crop((_tx, y0, x1, y1))
+            _tc, _ts = _enhance_ocr_crop(_tband)
+            variants.append((_tc, _ts, _tx))
+        variants.append((band, 1.0))
         from PIL import ImageOps
         gray = ImageOps.autocontrast(band.convert("L"))
         gs = min(3.0, OCR_MAX_SIDE / max(gray.width, gray.height))
         variants.append((gray.resize((round(gray.width * gs),
                                       round(gray.height * gs))), gs))
-        for crop, scale in variants:
+        for _var in variants:
+            crop, scale = _var[0], _var[1]
+            _vx = _var[2] if len(_var) > 2 else x0
             try:
                 boxes = (ocr_fn(crop) if ocr_fn is not None
                          else ocr_image_boxes(
                              crop, timeout=RETRY_TIMEOUT_SECONDS))
             except Exception:  # noqa: BLE001 - recovery is bonus
                 continue
-            mapped = [(t, x0 + bx / scale, y0 + by / scale,
+            mapped = [(t, _vx + bx / scale, y0 + by / scale,
                        bw / scale, bh / scale)
                       for t, bx, by, bw, bh in boxes or []]
             for m in match_lines(group_ocr_boxes(mapped), name_index):
@@ -1287,7 +1416,15 @@ def unique_collection_matches(img, categories, ocr_fn=None) -> list[dict]:
                        bw / scale, bh / scale))
     # Group per card column (boundaries sit in the gaps between
     # cards, so a centred name never straddles one).
-    bounds = [b * h for b in UNIQUE_COLUMN_BOUNDS_H]
+    # 1080p UI cards are relatively larger (Pierre 2026-12-21
+    # image-b70752b7: card 183px wide = 0.169h, pitch 0.185h,
+    # vs 0.148h/0.159h at 1440p) — 1440p constants put the
+    # pill ~22px left and ~15px low, not top-right under the
+    # name. Native ~1080p gets its own measured constants;
+    # downscaled/1440p geometry unchanged.
+    _1080 = 900 <= h <= 1200
+    _bounds_h = (0.207, 0.392) if _1080 else UNIQUE_COLUMN_BOUNDS_H
+    bounds = [b * h for b in _bounds_h]
     columns: dict[int, list] = {}
     for box in mapped:
         cx = box[1] + box[3] / 2
@@ -1309,13 +1446,20 @@ def unique_collection_matches(img, categories, ocr_fn=None) -> list[dict]:
                 and y + hh <= UNIQUE_CROP_BOTTOM_H * h + 4):
             continue
         cx, cy = x + w / 2, y + hh / 2
-        card_right = cx + UNIQUE_CARD_HALF_W_H * h
+        card_right = cx + (0.090 if _1080
+                           else UNIQUE_CARD_HALF_W_H) * h
         inset = UNIQUE_PILL_INSET_PX_1440 * (h / 1440)
         # Desired drawn pill: top-right inside the card, UNDER
         # the name header on the dark area (image-f41ebb88).
+        # At 1080p the header band bottom is ~0.015h below the
+        # glyph centre and the drawn pill is ~21px tall
+        # (font scales with height), not 28.
         pill_right = card_right - inset
-        pill_bottom = (cy + UNIQUE_PILL_TOP_BELOW_CY_H * h
-                       + inset + UNIQUE_PILL_HEIGHT_PX)
+        pill_bottom = (cy + (0.015 if _1080
+                             else UNIQUE_PILL_TOP_BELOW_CY_H) * h
+                       + inset + (UNIQUE_PILL_HEIGHT_PX * h / 1440
+                                  if _1080
+                                  else UNIQUE_PILL_HEIGHT_PX))
         # label_specs spec = rect bottom-right - 2; drawn pill
         # right = spec x + 4, bottom = spec y + 1 (both builds).
         rect_right = pill_right - 2

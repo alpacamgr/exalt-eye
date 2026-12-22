@@ -429,7 +429,7 @@ def _coarse_vectors(imgs):
     return _masked_unit_batch(stack, _COARSE_MASK, _COARSE_MASK_COUNT)
 
 
-_BOX_INTEGRAL = None  # (id(img), size, bbox, integral) single entry
+_BOX_INTEGRAL: dict = {}  # id(img) -> (img, bbox, integral)
 
 
 def _coarse_box_vectors(img, rects):
@@ -438,7 +438,7 @@ def _coarse_box_vectors(img, rects):
     pixels instead of a PIL resize. Scores land within ~0.02 of
     the exact PIL coarse vectors (masked identically) at ~10x
     less cost — refine offset ranking vectorized thousands of
-    crops per scan and PIL resize dominated Alt+F/Ctrl+F.
+    crops per scan and PIL resize dominated Ctrl+F.
     The integral over the rects' bbox is cached for reuse across
     the ranking stages of one scan."""
     global _BOX_INTEGRAL, _COARSE_MASK, _COARSE_MASK_COUNT
@@ -451,18 +451,24 @@ def _coarse_box_vectors(img, rects):
     y0 = max(0, min(r[1] for r in rects))
     x1 = min(img.width, max(r[0] + r[2] for r in rects))
     y1 = min(img.height, max(r[1] + r[3] for r in rects))
-    cache = _BOX_INTEGRAL
-    if cache is not None and cache[0] == id(img) \
-            and cache[1] == img.size \
-            and cache[2][0] <= x0 and cache[2][1] <= y0 \
-            and cache[2][2] >= x1 and cache[2][3] >= y1:
-        _id, _size, (x0, y0, x1, y1), ii = cache
+    cache = _BOX_INTEGRAL.get(id(img))
+    if cache is not None and cache[0] is img \
+            and cache[1][0] <= x0 and cache[1][1] <= y0 \
+            and cache[1][2] >= x1 and cache[1][3] >= y1:
+        _img, (x0, y0, x1, y1), ii = cache
     else:
-        gray = np.asarray(img.crop((x0, y0, x1, y1)).convert("L"),
-                          dtype=np.float64)
-        ii = np.zeros((gray.shape[0] + 1, gray.shape[1] + 1))
-        ii[1:, 1:] = gray.cumsum(0).cumsum(1)
-        _BOX_INTEGRAL = (id(img), img.size, (x0, y0, x1, y1), ii)
+        # int32 summed-area (exact; float64 integral over a
+        # near-full-frame bbox was a Ctrl+F hotspot, and the
+        # single-entry cache recomputed it whenever stash and
+        # inventory threads alternated bboxes).
+        gray = np.asarray(img.crop((x0, y0, x1, y1)).convert("L"))
+        ii = np.zeros((gray.shape[0] + 1, gray.shape[1] + 1),
+                      dtype=np.int32)
+        ii[1:, 1:] = np.cumsum(np.cumsum(
+            gray, axis=0, dtype=np.int32), axis=1, dtype=np.int32)
+        if len(_BOX_INTEGRAL) > 2:
+            _BOX_INTEGRAL.clear()
+        _BOX_INTEGRAL[id(img)] = (img, (x0, y0, x1, y1), ii)
     r = np.asarray(rects, dtype=np.float64)
     n = len(r)
     edges = np.arange(COARSE_SIZE + 1) / COARSE_SIZE
@@ -511,9 +517,12 @@ def _full_and_coarse_vectors(imgs):
     if _COARSE_MASK is None:
         _to_coarse_vector(imgs[0])
     resample = _resample()
-    stack = np.stack([np.asarray(
-        c.resize((TEMPLATE_SIZE, TEMPLATE_SIZE), resample),
-        dtype=np.float32) for c in imgs])  # N,32,32,3
+    stack = np.empty((len(imgs), TEMPLATE_SIZE, TEMPLATE_SIZE, 3),
+                     dtype=np.float32)
+    for i, c in enumerate(imgs):
+        stack[i] = np.asarray(
+            c.resize((TEMPLATE_SIZE, TEMPLATE_SIZE), resample),
+            dtype=np.float32)
     full = _masked_unit_batch(stack.reshape(len(imgs), -1),
                               _MASK, _MASK_COUNT)
     gray = stack @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
@@ -679,6 +688,16 @@ def _ghost_dim(cell_rgb, name: str | None = None) -> bool:
         # stricter bar like omens. Sweep/inference pass a
         # synthetic essence name for their candidate cells.
         return bright < 0.03 and p95 < 90
+    if cell_rgb.size[0] < 64 and bright < 0.02 and p95 < 60:
+        # 1080p Ritual ghost (Pierre 2026-12-21, 7.1 chaos pill
+        # on an empty slot): at 52px cells an offset crop pulls
+        # slot-border/ornament pixels in, bright leaks to
+        # 0.006-0.01 past the 0.005 bar, while p95 stays deep
+        # ghost-range (~38; ghosts <=55). The dimmest real
+        # sparse omen measures p95 68, so p95 < 60 with only
+        # border-leak bright is a ghost at small cell sizes.
+        # 1440p cells (>=64px) keep the calibrated bars below.
+        return True
     if name and name.startswith("Omen of "):
         # Expedition ghost 2026-12-20: placeholder arc measured
         # bright 0.000 / p95 53 in the screenshot, but an offset
@@ -749,6 +768,21 @@ def _cell_crops(cell_rgb) -> list:
     if w < 8 or h < 8:
         return []
     crops = [cell_rgb]
+    # Bottom-masked variant: some icons render larger in game than
+    # their poe.ninja template (Gemcutter's Prism diamond fills the
+    # 1080p inventory cell; clean score 0.65 < 0.75 bar, Pierre
+    # 2026-12-21). Masking the bottom strip with cell bg scored
+    # 0.81 — the price pill covering the bottom in his screenshot
+    # did the same, which is why offline pill shots matched but
+    # live clean captures missed. Margin to 2nd was huge (0.42).
+    try:
+        Image = _require_pil()
+        masked = cell_rgb.copy()
+        masked.paste(Image.new("RGB", (w, h - int(h * 0.80)), _BG),
+                     (0, int(h * 0.80)))
+        crops.append(masked)
+    except Exception:  # noqa: BLE001 - extra crop is best-effort
+        pass
     # Multiple center crops: icon inset varies by window type
     # (stash vs reward vs vendor grids scale icons differently;
     # tablets only matched at one inset before this).
@@ -1057,9 +1091,18 @@ def _unique_best_batch(crops, names, template_meta, footprint):
     best = scores[np.arange(len(crops)), best_idx]
     # Second distinct name: mask out every template sharing the
     # best name (flask desat variants), then max again.
+    # Second distinct name from the top-3 only (desat variants
+    # come in pairs, so a distinct name is always in the top 3);
+    # the full same-name mask was crops x candidates bool.
     name_arr = np.array(cand_names)
-    same = name_arr[None, :] == name_arr[best_idx][:, None]
-    second = np.where(same, -np.inf, scores).max(axis=1)
+    k = min(3, scores.shape[1])
+    top_idx = np.argpartition(-scores, k - 1, axis=1)[:, :k]
+    top_scores = np.take_along_axis(scores, top_idx, axis=1)
+    order = np.argsort(-top_scores, axis=1)
+    top_idx = np.take_along_axis(top_idx, order, axis=1)
+    top_scores = np.take_along_axis(top_scores, order, axis=1)
+    distinct = name_arr[top_idx] != name_arr[best_idx][:, None]
+    second = np.where(distinct, top_scores, -np.inf).max(axis=1)
     second = np.where(np.isfinite(second), second, 0.0)
     return [(cand_names[j], float(b), float(s))
             for j, b, s in zip(best_idx, best, second)]
@@ -1101,16 +1144,26 @@ def _unique_best_batch24(crops, names, template_meta, footprint):
     scores = vecs @ mat_t
     best_idx = np.argmax(scores, axis=1)
     best = scores[np.arange(len(crops)), best_idx]
+    # Second distinct name from the top-3 only (desat variants
+    # come in pairs, so a distinct name is always in the top 3);
+    # the full same-name mask was crops x candidates bool.
     name_arr = np.array(cand_names)
-    same = name_arr[None, :] == name_arr[best_idx][:, None]
-    second = np.where(same, -np.inf, scores).max(axis=1)
+    k = min(3, scores.shape[1])
+    top_idx = np.argpartition(-scores, k - 1, axis=1)[:, :k]
+    top_scores = np.take_along_axis(scores, top_idx, axis=1)
+    order = np.argsort(-top_scores, axis=1)
+    top_idx = np.take_along_axis(top_idx, order, axis=1)
+    top_scores = np.take_along_axis(top_scores, order, axis=1)
+    distinct = name_arr[top_idx] != name_arr[best_idx][:, None]
+    second = np.where(distinct, top_scores, -np.inf).max(axis=1)
     second = np.where(np.isfinite(second), second, 0.0)
     return [(cand_names[j], float(b), float(s2))
             for j, b, s2 in zip(best_idx, best, second)]
 
 
 def _unique_trial_search(img, raw, ks, initials, gate, fp,
-                         pitch_x, pitch_y, names, template_meta):
+                         pitch_x, pitch_y, names, template_meta,
+                         max_live=None):
     """Hierarchical alignment search for unique candidates.
 
     Full grid was 49 trial crops per candidate (flasks 315) and
@@ -1129,8 +1182,11 @@ def _unique_trial_search(img, raw, ks, initials, gate, fp,
         axis_x = [n * step_x for n in range(-3, 4)]
         insets = (-0.04, 0.05)
     else:
-        axis_y = [n * step_y for n in range(-2, 3)]
-        axis_x = [n * step_x for n in range(-2, 3)]
+        # +-5 steps: refined origins sit ~20px off true item
+        # origin at 1080p (Bones of Ullr 288,243 vs 306,265;
+        # step 4, +-2 missed the 0.86 peak entirely).
+        axis_y = [n * step_y for n in range(-5, 6)]
+        axis_x = [n * step_x for n in range(-5, 6)]
         insets = (0.05,)
     best_by_k = {}
     live = []
@@ -1138,6 +1194,21 @@ def _unique_trial_search(img, raw, ks, initials, gate, fp,
         if best_u is not None and best_u[1] >= gate:
             best_by_k[k] = (best_u, raw[k][2], raw[k][3])
             live.append(k)
+    # Overlapping live twins (snapped/unsnapped, same item)
+    # each ran the full trial grid — keep best-initial twin.
+    _live_sorted = sorted(live, key=lambda k: -best_by_k[k][0][1])
+    live = []
+    for k in _live_sorted:
+        if any(_rect_overlap(raw[k][2], raw[j][2]) > 0.5
+               for j in live):
+            continue
+        live.append(k)
+    if max_live and len(live) > max_live:
+        # Reward speed: 137 live candidates across footprints
+        # on Favours, most false; true uniques' initials rank
+        # top-16 per footprint (verified on Pierre's screenshot,
+        # same 10 items). Cap trial search, keep initials.
+        live = sorted(live, key=lambda k: -best_by_k[k][0][1])[:max_live]
 
     def run_trials(trials):
         """trials: [(k, rect)] -> fold winners into best_by_k,
@@ -1159,21 +1230,34 @@ def _unique_trial_search(img, raw, ks, initials, gate, fp,
         return round_best
 
     # Stage 1: cross along both axes through the detected origin.
+    # Multi-cell: 2D coarse grid instead — refined origins sit
+    # diagonally ~20px off (Bones of Ullr +18/+22 at 1080p) and
+    # neither axis alone scores, so the cross never finds it.
     trials = []
     for k in live:
+        if best_by_k[k][0][1] >= 0.90:
+            continue  # settled; exact rescore still applies
         x, y, uw, uh = raw[k][2]
-        for dy in axis_y:
-            if dy:
-                trials.append((k, (x, y + dy, uw, uh)))
-        for dx in axis_x:
-            if dx:
-                trials.append((k, (x + dx, y, uw, uh)))
+        if fp == (1, 2):
+            for dy in axis_y:
+                if dy:
+                    trials.append((k, (x, y + dy, uw, uh)))
+            for dx in axis_x:
+                if dx:
+                    trials.append((k, (x + dx, y, uw, uh)))
+        else:
+            for dy in axis_y[::2]:
+                for dx in axis_x[::2]:
+                    if dx or dy:
+                        trials.append((k, (x + dx, y + dy, uw, uh)))
     round_best = run_trials(trials)
     # Stage 2: 3x3 step neighbourhood around each cross winner
     # (origin included as a centre when the cross found nothing
     # better — diagonals around the detected rect still matter).
     trials = []
     for k in live:
+        if best_by_k[k][0][1] >= 0.90:
+            continue
         x, y, uw, uh = raw[k][2]
         cx, cy = x, y
         if k in round_best and \
@@ -1188,6 +1272,8 @@ def _unique_trial_search(img, raw, ks, initials, gate, fp,
     # Stage 3: inset variants at the winning rect only.
     trials = []
     for k in live:
+        if best_by_k[k][0][1] >= 0.90:
+            continue
         x, y, uw, uh = best_by_k[k][1]
         for inset in insets:
             ix, iy = int(uw * inset), int(uh * inset)
@@ -1197,14 +1283,25 @@ def _unique_trial_search(img, raw, ks, initials, gate, fp,
     return best_by_k
 
 
-def _unique_bar(footprint):
-    """(score, margin) acceptance bar for a unique footprint."""
+def _unique_bar(footprint, cell_px=None):
+    """(score, margin) acceptance bar for a unique footprint.
+
+    Small cells (1080p, ~54px vs 72px at 1440p) score uniques
+    systematically lower (Ritual Favours near-misses 0.589-0.611
+    vs the 0.60 bar, Pierre 2026-12-21): relax score/margin a
+    little when the cell is under 64px. Margin still guards
+    rare-base lookalikes."""
     if footprint == (1, 1):
-        return UNIQUE_MATCH_THRESHOLD, UNIQUE_MATCH_MARGIN
-    if footprint == (1, 2):  # flasks only — see constants above
-        return (UNIQUE_FLASK_MATCH_THRESHOLD,
-                UNIQUE_FLASK_MATCH_MARGIN)
-    return UNIQUE_MULTI_MATCH_THRESHOLD, UNIQUE_MULTI_MATCH_MARGIN
+        thr, mar = UNIQUE_MATCH_THRESHOLD, UNIQUE_MATCH_MARGIN
+    elif footprint == (1, 2):  # flasks only — see constants above
+        thr, mar = (UNIQUE_FLASK_MATCH_THRESHOLD,
+                    UNIQUE_FLASK_MATCH_MARGIN)
+    else:
+        thr, mar = UNIQUE_MULTI_MATCH_THRESHOLD, UNIQUE_MULTI_MATCH_MARGIN
+    if cell_px is not None and cell_px < 64:
+        thr -= 0.03
+        mar = max(0.08, mar - 0.02)
+    return thr, mar
 
 
 def match_unique(crop, names, template_meta, footprint):
@@ -1690,11 +1787,15 @@ def _apply_gem_row_levels(occupied, hits, labels, img_width: int,
                      for i in row) / len(row)
         label_level = None
         for label_y, lv in labels:
-            if label_y < row_cy <= label_y + 2.6 * pitch_y:
+            if label_y < row_cy <= label_y + 3.2 * pitch_y:
                 label_level = lv  # nearest label above wins
+        # Glyph consensus overrides the printed label only when
+        # it is broad (>=4): at 1080p XVIII reads XIII on every
+        # gem of a sparse 3-gem row (Pierre 2026-12-21 third
+        # row), and 3 agreeing misreads must not beat LEVEL 18.
         if label_level is not None and not (
                 consensus and consensus[0] != label_level
-                and consensus[1] >= 3):
+                and consensus[1] >= 4):
             chosen, source = label_level, "LEVEL label"
         elif consensus:
             chosen, source = consensus[0], "row consensus"
@@ -1792,8 +1893,30 @@ def _gem_grid_sweep(img, occupied, hits, labels):
                        for existing in row_cys):
                 row_cys.append(cy)
             cy += pitch_y
+    # Gap-fill: a sparse sub-row whose gems all missed initial
+    # detection (Level 18 third row, 3 gems, Pierre 2026-12-21)
+    # has no cluster, and label OCR can miss too. Insert pitch
+    # steps between known rows across any >1.4-pitch gap; empty
+    # inserted rows (section labels) simply match nothing.
     row_cys.sort()
-    max_cx = img.width * 0.255
+    filled = []
+    for a, b in zip(row_cys, row_cys[1:]):
+        filled.append(a)
+        cy = a + pitch_y
+        while cy < b - 0.4 * pitch_y:
+            filled.append(cy)
+            cy += pitch_y
+    if row_cys:
+        filled.append(row_cys[-1])
+    row_cys = filled
+    # Panel width scales with HEIGHT, not width: 0.255w is the
+    # gem grid's right edge only on 3440x1440 ultrawide. At
+    # 1920x1080 it capped centers at 489px and the last two
+    # columns (centers ~535/583) never swept (Pierre
+    # 2026-12-21 Skill gem tab). Height-based bound covers
+    # 12 columns at any aspect; cap at half width so the
+    # inventory panel can never enter.
+    max_cx = min(img.width * 0.52, img.size[1] * 0.565)
     # Joint phase/row-offset search on the fullest row, coarse then
     # fine; other rows then refine their own offset at fixed phase.
     anchor_cy = sum(occupied[i][1][1] + occupied[i][1][3] / 2
@@ -2256,7 +2379,13 @@ def _prep_count_crop(crop, denoise: bool = False):
         ink = _digit_components_only(ink)
     out = np.where(ink, 0, 255).astype(np.uint8)
     img = Image.fromarray(out, "L").convert("RGB")
-    return img.resize((img.width * 4, img.height * 4), Image.NEAREST)
+    # Scale to the canonical 1440p tile height (88px): a 1080p
+    # crop is 32x18, and 4x = 128x72 tiles are too small for
+    # Windows OCR (counts fell back to 1). 1440p crop 42x22 -> 4x
+    # unchanged; 1080p -> 5x = 160x90, same tile OCR reads.
+    factor = max(4, round(88 / max(1, img.height)))
+    return img.resize((img.width * factor, img.height * factor),
+                      Image.NEAREST)
 
 
 def _digit_components_only(ink):
@@ -2402,11 +2531,17 @@ def read_stack_count(cell_rgb) -> int | None:
     if not rows:
         return None
     np = _require_numpy()
+    # 1080p glyphs are rendered smaller/bolder than the 1440p
+    # templates: correct digits score ~0.63 (68/8/21 on Pierre's
+    # 2026-12-21 second-monitor shot) vs >=0.91 at 1440p, so the
+    # 0.75 bar rejected every stack -> unit prices. Small cells
+    # (<64px, i.e. below ~1280p) use 0.60; margin gate unchanged.
+    bar = 0.60 if cell_rgb.size[1] < 64 else 0.75
     digits = []
     for scores in rows:
         order = np.argsort(-scores)
         best, second = float(scores[order[0]]), float(scores[order[1]])
-        if best < 0.75 or best - second < 0.12:
+        if best < bar or best - second < 0.12:
             return None
         digits.append(str(int(order[0])))
     value = int("".join(digits))
@@ -2936,7 +3071,7 @@ def detect_slots(img, region=(0.0, 0.105, 0.262, 0.86),
             # (unique collection) run below 0.72 of height.
             x1 = max(x1, min(int(width * 0.52), int(height * 0.63)))
         # Crop BEFORE the navy test — full-frame int16 math wasted.
-        a = np.asarray(img.crop((x0, y0, x1, y1))).astype(np.int16)
+        a = np.asarray(img.crop((x0, y0, x1, y1)))
         # Occupied slot background: navy, or dark red (reward
         # items like Empire's Grasp gloves sit on red).
         mask = _slot_bg_mask_array(a)
@@ -2993,11 +3128,12 @@ def detect_slots(img, region=(0.0, 0.105, 0.262, 0.86),
 
 def _navy_mask(img):
     np = _require_numpy()
-    a = np.asarray(img).astype(np.int16)
-    return ((a[:, :, 2] > 22) & (a[:, :, 2] < 115)
-            & (a[:, :, 2] > a[:, :, 0] + 14)
-            & (a[:, :, 2] > a[:, :, 1] + 8)
-            & (a[:, :, 0] < 48))
+    a = np.asarray(img)
+    r, g, b = a[:, :, 0], a[:, :, 1], a[:, :, 2]
+    # uint8-safe differences: the b>r guard makes the wrapped
+    # subtraction harmless (False & anything = False).
+    return ((b > 22) & (b < 115) & (b > r) & ((b - r) > 14)
+            & (b > g) & ((b - g) > 8) & (r < 48))
 
 
 def _slot_bg_mask_array(a):
@@ -3008,16 +3144,14 @@ def _slot_bg_mask_array(a):
     ~RGB 42,3,3): navy-only detection never produced its cells,
     so no unique candidate was even generated. Dark-red bounds
     exclude fire/candle decoration (brighter, greener)."""
-    navy = ((a[:, :, 2] > 22) & (a[:, :, 2] < 115)
-            & (a[:, :, 2] > a[:, :, 0] + 14)
-            & (a[:, :, 2] > a[:, :, 1] + 8)
-            & (a[:, :, 0] < 48))
+    r, g, b = a[:, :, 0], a[:, :, 1], a[:, :, 2]
+    navy = ((b > 22) & (b < 115) & (b > r) & ((b - r) > 14)
+            & (b > g) & ((b - g) > 8) & (r < 48))
     # Strict bounds: broader red matched dark-brown scenery and
     # exploded detected slots 58 -> 334 on Pierre's screenshot.
-    red = ((a[:, :, 0] >= 28) & (a[:, :, 0] < 75)
-           & (a[:, :, 1] < 20) & (a[:, :, 2] < 20)
-           & (a[:, :, 0] > a[:, :, 1] + 22)
-           & (a[:, :, 0] > a[:, :, 2] + 22))
+    red = ((r >= 28) & (r < 75) & (g < 20) & (b < 20)
+           & (r > g) & ((r - g) > 22)
+           & (r > b) & ((r - b) > 22))
     # Unique-rarity slot background is brown/gold, not navy:
     # owned uniques in the Unique Collection tab (and unique gear
     # generally) were invisible to navy-only detection, so the
@@ -3025,28 +3159,36 @@ def _slot_bg_mask_array(a):
     # are strict (warm, dim, R>G>B) to keep panel wood/scenery
     # out; ghost (unowned) slots stay dimmer and are rejected
     # downstream by _ghost_dim at match level.
-    unique_bg = ((a[:, :, 0] >= 42) & (a[:, :, 0] < 118)
-                 & (a[:, :, 1] >= 26) & (a[:, :, 1] < 78)
-                 & (a[:, :, 2] < 48)
-                 & (a[:, :, 0] > a[:, :, 1] + 14)
-                 & (a[:, :, 1] > a[:, :, 2] + 8))
+    unique_bg = ((r >= 42) & (r < 118) & (g >= 26) & (g < 78)
+                 & (b < 48) & (r > g) & ((r - g) > 14)
+                 & (g > b) & ((g - b) > 8))
     return navy | red | unique_bg
 
 
 _SLOT_BG_II_CACHE: dict = {}
+import threading as _threading
+_SLOT_BG_LOCK = _threading.Lock()
 
 
 def _slot_bg_integral(img):
-    hit = _SLOT_BG_II_CACHE.get("entry")
-    if hit is not None and hit[0] is img:
-        return hit[1]
-    np = _require_numpy()
-    mask = _slot_bg_mask_array(np.asarray(img).astype(np.int16))
-    ii = np.zeros((mask.shape[0] + 1, mask.shape[1] + 1),
-                  dtype=np.int32)
-    ii[1:, 1:] = np.cumsum(np.cumsum(mask, axis=0), axis=1)
-    _SLOT_BG_II_CACHE["entry"] = (img, (ii, mask.shape))
-    return ii, mask.shape
+    # Stash + inventory scans run in parallel on the same
+    # screenshot: single-entry cache thrashed/recomputed the
+    # full-frame integral. Key by image identity (holding a ref
+    # so the id can't be reused), bounded to the last 2 frames.
+    with _SLOT_BG_LOCK:
+        hit = _SLOT_BG_II_CACHE.get(id(img))
+        if hit is not None and hit[0] is img:
+            return hit[1]
+        np = _require_numpy()
+        mask = _slot_bg_mask_array(np.asarray(img))
+        ii = np.zeros((mask.shape[0] + 1, mask.shape[1] + 1),
+                      dtype=np.int32)
+        ii[1:, 1:] = np.cumsum(np.cumsum(
+            mask, axis=0, dtype=np.int32), axis=1, dtype=np.int32)
+        if len(_SLOT_BG_II_CACHE) > 2:
+            _SLOT_BG_II_CACHE.clear()
+        _SLOT_BG_II_CACHE[id(img)] = (img, (ii, mask.shape))
+        return ii, mask.shape
 
 
 def _slot_bg_fraction(img, rect) -> float:
@@ -3090,40 +3232,42 @@ def _refine_slots(img, slots, scale):
     np = _require_numpy()
     ii, (mh, mw) = _slot_bg_integral(img)
 
-    def fracs(x, y, w, h, dxs, dys):
-        """Navy fraction grid for offsets dxs x dys (rows = dys)."""
-        x0 = np.clip(x + dxs[None, :], 0, mw)
-        x1 = np.clip(x + dxs[None, :] + w, 0, mw)
-        y0 = np.clip(y + dys[:, None], 0, mh)
-        y1 = np.clip(y + dys[:, None] + h, 0, mh)
-        s = ii[y1, x1] - ii[y0, x1] - ii[y1, x0] + ii[y0, x0]
-        area = np.maximum((x1 - x0) * (y1 - y0), 1)
-        return np.where((x1 > x0) & (y1 > y0), s / area, 0.0)
-
     radius = int(round(22 * scale))
     coarse_off = np.arange(-radius, radius + 1, 3)
     fine_off = np.arange(-3, 4)
-    out = []
-    for x, y, w, h in slots:
-        grid = fracs(x, y, w, h, coarse_off, coarse_off)
-        best_f = float(fracs(x, y, w, h, np.array([0]),
-                             np.array([0]))[0, 0])
-        bx, by = x, y
-        for j, dy in enumerate(coarse_off):
-            for i, dx in enumerate(coarse_off):
-                f = float(grid[j, i])
-                if f > best_f + 0.01:
-                    best_f, bx, by = f, x + int(dx), y + int(dy)
-        base_x, base_y = bx, by
-        grid = fracs(base_x, base_y, w, h, fine_off, fine_off)
-        for j, dy in enumerate(fine_off):
-            for i, dx in enumerate(fine_off):
-                f = float(grid[j, i])
-                if f > best_f + 0.005:
-                    best_f = f
-                    bx, by = base_x + int(dx), base_y + int(dy)
-        if best_f >= 0.06:
-            out.append((bx, by, w, h))
+    rects = np.asarray(slots, dtype=int)
+    xs, ys, ws, hs = rects[:, 0], rects[:, 1], rects[:, 2], rects[:, 3]
+
+    def fracs_batch(bx, by, offs):
+        # (n, len(offs), len(offs)) navy fractions, one integral
+        # gather for every slot/offset (per-slot numpy calls and
+        # Python offset loops dominated reward detect_slots).
+        x0 = np.clip(bx[:, None, None] + offs[None, None, :], 0, mw)
+        x1 = np.clip(bx[:, None, None] + offs[None, None, :]
+                     + ws[:, None, None], 0, mw)
+        y0 = np.clip(by[:, None, None] + offs[None, :, None], 0, mh)
+        y1 = np.clip(by[:, None, None] + offs[None, :, None]
+                     + hs[:, None, None], 0, mh)
+        total = ii[y1, x1] - ii[y0, x1] - ii[y1, x0] + ii[y0, x0]
+        area = np.maximum((x1 - x0) * (y1 - y0), 1)
+        return np.where((x1 > x0) & (y1 > y0), total / area, 0.0)
+
+    best_f = fracs_batch(xs, ys, np.array([0]))[:, 0, 0].copy()
+    bx, by = xs.copy(), ys.copy()
+    for offs, margin in ((coarse_off, 0.01), (fine_off, 0.005)):
+        grid = fracs_batch(bx, by, offs)
+        flat = grid.reshape(len(slots), -1)
+        idx = np.argmax(flat, axis=1)
+        top = flat[np.arange(len(slots)), idx]
+        improve = top > best_f + margin
+        if improve.any():
+            dy = offs[idx // len(offs)]
+            dx = offs[idx % len(offs)]
+            bx = np.where(improve, bx + dx, bx)
+            by = np.where(improve, by + dy, by)
+            best_f = np.where(improve, top, best_f)
+    out = [(int(bx[i]), int(by[i]), int(ws[i]), int(hs[i]))
+           for i in range(len(slots)) if best_f[i] >= 0.06]
     uniq = []
     for s in sorted(out, key=lambda s: (s[1], s[0])):
         if not any(abs(s[0] - u[0]) < 12 * scale
@@ -3675,7 +3819,8 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
             by_fp: dict[tuple, list[int]] = {}
             for k, entry in enumerate(raw):
                 by_fp.setdefault(entry[4], []).append(k)
-            for fp, ks in by_fp.items():
+            def _fp_work(_item):
+                fp, ks = _item
                 initials = _unique_best_batch24(
                     [raw[k][3] for k in ks], names, template_meta, fp)
                 if not sweeps and len(ks) > 12:
@@ -3716,14 +3861,19 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
                 # outset crop variant is needed too. Other
                 # footprints keep the tight search (speed +
                 # overfit guard).
-                if reward and len(ks) > 24:
-                    _order = sorted(range(len(ks)), key=lambda t: -(initials[t][1] if initials[t] else 0.0))[:24]
+                if reward and len(ks) > 64:
+                    # Cap 24 crowded true 2x2 uniques (Bones of
+                    # Ullr/Lochtonial, Ritual 1080p) out by
+                    # misaligned-initial score; batched trials
+                    # make 64 affordable.
+                    _order = sorted(range(len(ks)), key=lambda t: -(initials[t][1] if initials[t] else 0.0))[:64]
                     ks = [ks[t] for t in _order]; initials = [initials[t] for t in _order]
                 unique_tried_rects.extend(raw[k][2] for k in ks)
                 gate = 0.30 if fp == (1, 2) else 0.38
                 best_by_k = _unique_trial_search(
                     img, raw, ks, initials, gate, fp,
-                    pitch_x, pitch_y, names, template_meta)
+                    pitch_x, pitch_y, names, template_meta,
+                    max_live=16 if reward else None)
                 if fp == (1, 2) and best_by_k:
                     # Fine stage: flask score has a 1px cliff
                     # (Pierre's Blood of the Warrior: 0.538 at
@@ -3768,7 +3918,9 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
                             list(best_by_k.items()), exact):
                         if best_u is not None:
                             best_by_k[k] = (best_u, rect_u, crop)
-                threshold, margin = _unique_bar(fp)
+                _cell = (best_by_k[next(iter(best_by_k))][1][2] / fp[0]
+                         if best_by_k else None)
+                threshold, margin = _unique_bar(fp, _cell)
                 for k, (best_u, rect_u, crop) in best_by_k.items():
                     # Reward navy guard: true reward items sit on
                     # navy grid cells (navy fraction >= ~0.25 on
@@ -3776,7 +3928,8 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
                     # false-matched Mjölner 0.685/margin 0.21 at
                     # navy 0.18 once desat variants landed.
                     _navy_ok = (not reward
-                                or _slot_bg_fraction(img, rect_u) >= 0.20)
+                                or (_slot_bg_fraction(img, rect_u) >= 0.20
+                                    and rect_u[1] >= img.height * 0.10))
                     # Per-footprint bar (see _unique_bar): multi
                     # 0.60/0.14, flasks 0.50/0.28.
                     if _navy_ok and best_u[1] >= threshold and \
@@ -3794,6 +3947,14 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
                               f"fp={fp} score {best_u[1]:.3f} margin "
                               f"{best_u[1] - best_u[2]:.3f} at "
                               f"{rect_u} (bar {threshold}/{margin})")
+            # Footprints independent: parallel (numpy/PIL
+            # release GIL) — reward unique pass was ~5s serial.
+            if len(by_fp) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(min(4, len(by_fp))) as _ex:
+                    list(_ex.map(_fp_work, by_fp.items()))
+            else:
+                for _it in by_fp.items(): _fp_work(_it)
             # Best score first. A candidate is blocked only if its
             # origin cell was consumed or it would swallow another
             # accepted unique's origin — neighbouring items share
@@ -4041,8 +4202,37 @@ def _scan_cells(cell_imgs, names, matrix, price_lookup,
         _cell = 72 * (img.size[1] / _REF_H) if img is not None else 72
         _multi = (i in unique_hit_idx and _rect is not None
                   and (_rect[2] > 1.3 * _cell or _rect[3] > 1.3 * _cell))
+        # Slot-background guard (Pierre 2026-12-21): Ritual ghost
+        # slot and Augment header icon priced 7.1 chaos / 2.17 div.
+        # Neither sits on a real slot background (bg fraction
+        # 0.01 / 0.00-0.10 measured) while every real matched slot
+        # measured >=0.16 (dim omens 0.40+, inventory 0.16+).
+        # Reward windows already guard uniques at 0.20; stash/
+        # inventory 1x1 matches get 0.12. Multi-cell exempt.
+        # Large bright icons fill their cell, leaving little slot
+        # bg: real Perfect Essence of Abrasion x20 (Pierre
+        # 2026-12-21, image-0e242efb) measured bg 0.11 / bright
+        # 0.32 and the 0.14 guard rejected it (Seeking/Opulence/
+        # Body too). Ghosts are dim (bright ~0), so the bg guard
+        # only applies to dim cells; _ghost_dim still catches
+        # essence placeholders (bright 0.000).
+        _bg_bad = (img is not None
+                   and _rect is not None
+                   and _slot_bg_fraction(img, _rect) < 0.14
+                   and _cell_stats(occupied[i][0])[1] < 0.25)
+        # Augment sub-tab header icons (y~125 at 1080p) match a
+        # soul core at 2.17 div and are bright with bg ~0.11, so
+        # neither guard above drops them. No stash grid starts
+        # above 0.125*height except the Essence tab (top row
+        # y145 at 1080p, exempt); inventory/reward grids sit far
+        # lower. Header-band 1x1 matches are window chrome.
+        _header_bad = (img is not None and _rect is not None
+                       and hit is not None
+                       and "Essence of " not in hit[0]
+                       and _rect[1] < 0.125 * img.height)
         if hit is not None and not _multi \
-                and _ghost_dim(occupied[i][0], hit[0]):
+                and (_bg_bad or _header_bad
+                     or _ghost_dim(occupied[i][0], hit[0])):
             print(f"[stash] ghost slot rejected: {hit[0]} "
                   f"at {occupied[i][1]}")
             hits[i] = None
@@ -4153,6 +4343,22 @@ def _rect_overlap(a, b) -> float:
             / max(1, min(a[2] * a[3], b[2] * b[3])))
 
 
+def _drop_header_icons(matched, img_height):
+    """Drop Ritual Favours header icons (coin/hourglass-lock)
+    matched as items: narrow slots centred above the grid top
+    (top shared by most slots) in the header band."""
+    if len(matched) < 5:
+        return matched
+    _s = img_height / 1440.0
+    _tops = sorted(s["rect"][1] for s in matched)
+    _grid_top = max(_tops, key=lambda t: sum(
+        1 for u in _tops if abs(u - t) <= 12 * _s))
+    return [s for s in matched if not (
+        s["rect"][2] <= 90 * _s and s["rect"][3] <= 180 * _s
+        and s["rect"][1] + s["rect"][3] / 2 < _grid_top
+        and s["rect"][1] < 0.22 * img_height)]
+
+
 def scan_reward_window(img, names, matrix, price_lookup,
                        coarse=None, progress=None,
                        template_meta=None, cancel_event=None,
@@ -4224,8 +4430,32 @@ def scan_reward_window(img, names, matrix, price_lookup,
         # Unsnapped raw grid slots included: navy snap can pull a
         # dark-art item's slot half a cell off-grid (dimmed flask),
         # leaving no candidate at the true origin — see detect_slots.
-        slots = detect_slots(img, REWARD_REGION, geometry,
+        _region = REWARD_REGION
+        if img.width / img.height < 2.2:
+            # 16:9 inventory starts ~w-867s, inside 0.72w: keep
+            # reward matching out of the inventory columns.
+            _rx = min(REWARD_REGION[2],
+                      (img.width - 880 * (img.height / 1440.0))
+                      / img.width)
+            _region = (REWARD_REGION[0], REWARD_REGION[1], _rx,
+                       REWARD_REGION[3])
+        slots = detect_slots(img, _region, geometry,
                              include_unsnapped=True)
+        # Snapped+unsnapped twins (~20px apart at 1080p) exploded
+        # to 282 slots on Favours, crowding unique candidates out
+        # of the trial cap (gloves/amulet missed live). Dedupe by
+        # origin proximity within 0.37 pitch.
+        _pitch = geometry[2] * img.height / 1440.0
+        _dedup = []
+        for _sl in slots:
+            if any(abs(_sl[0] - _k[0]) <= 0.37 * _pitch
+                   and abs(_sl[1] - _k[1]) <= 0.37 * _pitch
+                   and _sl[2] == _k[2] for _k in _dedup):
+                continue
+            _dedup.append(_sl)
+        if len(slots) > 220:
+            _huge_slots = True
+        slots = _dedup
         if len(slots) > 220:
             _huge_slots = True
         _detect_s = time.monotonic() - _gt0
@@ -4258,7 +4488,7 @@ def scan_reward_window(img, names, matrix, price_lookup,
             elif slot["score"] > dup["score"]:
                 matched[matched.index(dup)] = slot
         _no_new_streak = _no_new_streak + 1 if _new == 0 else 0
-        print(f"[timing] geometry {geometry}: slots={len(slots)} "
+        print(f"[timing] geometry {tuple(round(g * img.height / 1440.0, 1) for g in geometry)}: slots={len(slots)} "
               f"detect={_detect_s:.2f}s "
               f"scan={time.monotonic() - _gt0 - _detect_s:.2f}s "
               f"new={_new} matched={len(matched)} "
@@ -4294,6 +4524,13 @@ def scan_reward_window(img, names, matrix, price_lookup,
             slot["count"] = counts.get(id(slot), 1)
             slot["total"] = (slot["unit_value"] * slot["count"]
                              if slot["unit_value"] is not None else 0.0)
+    # Header icons are not rewards: the Ritual Favours lock/
+    # hourglass button above the grid matched as a 4.2 ex item
+    # (Pierre 2026-12-21, image-41378af1). A lone 1x1 slot
+    # sitting a full cell above every other slot, in the top
+    # header band, is window chrome — drop it. Grid items
+    # (gloves/amulet bottom-left included) share the grid top.
+    matched = _drop_header_icons(matched, img.height)
     found: dict[str, dict] = {}
     for slot in matched:
         entry = found.setdefault(
@@ -4452,7 +4689,11 @@ def detect_inventory_slots(img) -> list[tuple[int, int, int, int]]:
     # pill and the printed Fenumus rows never priced). Real
     # panels score 29-37 (sparse image-6ff3cd49: 32-35); world
     # scenery ~4. frac kept for diagnostics/future tuning.
-    if line_score <= 20.0:
+    # Line score scales with resolution (thinner lines at 1080p:
+    # Pierre 1920x1080 real panel 19.5 vs 29-37 at 1440p, scenery
+    # ~4 at 1440p). Fixed 20 rejected 1080p -> generic fallback
+    # misaligned and missed Gemcutter's Prism (2026-12-21).
+    if line_score <= 20.0 * scale:
         return []  # inventory panel not open
     if dx or dy:
         print(f"[stash] inventory grid aligned offset ({dx},{dy})")
